@@ -1,53 +1,71 @@
 """
-ECI Candidate Affidavit scraper - Airflow DAG
-=============================================
+ECI Candidate Affidavit scraper - Airflow DAG (parallel, rate-limited)
+======================================================================
 Walks every dropdown on https://affidavit.eci.gov.in/candidate-affidavit
 (Election -> Election Type -> State -> Phase -> Constituency), reads every
 candidate card, opens every "View more" profile page and saves the profile
 data (JSON + raw HTML), the candidate photo and every affidavit /
 counter-affidavit PDF, plus CSV indexes.
 
+How it stays fast without overloading ECI
+-----------------------------------------
+* The work is split into small UNITS (one election + type + state each) that
+  run as parallel Airflow tasks (PARALLEL_TASKS at a time).
+* All parallel tasks share ONE request budget per website ("Max Requests Per
+  Second", default 1.5/s in total). The budget is enforced across processes
+  with a lock file in the run folder, so adding parallel tasks never adds load.
+* If ECI answers 429 / 503 / 403 ("too many requests" / "busy" / firewall
+  block), EVERY task pauses together (global cool-down), then resumes slowly.
+* Files from the previous run are reused (hard-linked, no extra disk space),
+  so only new or changed files are downloaded again.
+* Hard network timeouts, a stall watchdog and a per-task time limit mean a
+  task can no longer hang for days: it fails and Airflow retries it, resuming
+  where it stopped.
+
 Tasks
 -----
-  prepare_run_folder  -> creates this run's folder
-                         <target>/eci_affidavit_run_<YYYYMMDD>_<HHMMSS>_<unix>
-                         and deletes the oldest run folders so only the
-                         latest "Runs To Keep" (default 3) remain
-  discover_elections  -> reads the Election dropdown (filtered by the
-                         "Election Filter" param)
-  scrape_election     -> one mapped task per election, run one at a time;
-                         resumable, so a retry continues where it stopped
-  build_csv_reports   -> builds candidates_all.csv, one candidates.csv per
-                         election, and verification_report.csv
+  prepare_run_folder  -> creates <target>/eci_affidavit_run_<YYYYMMDD>_<HHMMSS>_<unix>,
+                         deletes run folders beyond "Runs To Keep"
+  discover_units      -> reads the Election / Type / State dropdowns
+  scrape_unit         -> one mapped task per election+type+state, PARALLEL_TASKS at a time
+  build_csv_reports   -> merges everything into the CSV files + final rotation
 
 Output layout (inside each run folder):
 
   _data/                     candidates_all.csv, verification_report.csv,
-                             scrape.log, failed_downloads.txt,
-                             unavailable_on_site.txt, catalog/, state/
+                             failed_downloads.txt, unavailable_on_site.txt,
+                             units.json, logs/, state/, ratelimit/
   <Election>/<Type>/<State>/<Phase N>/<Constituency>/<Name>__nom<id>/
       profile.json  profile.html  photo.jpg  Affidavit_<id>.pdf ...
 
 Requirements on the Airflow workers:  pip install requests beautifulsoup4
+The shared rate limit uses a lock file, so all scrape tasks must run on the
+same machine or share the target directory over a filesystem with locking.
 """
 
 from __future__ import annotations
 
 import base64
-import math
-from collections import Counter
 import csv
 import hashlib
 import json
 import logging
+import math
 import os
+import random
 import re
-import sys
+import shutil
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
+
+try:
+    import fcntl  # Linux / macOS: cross-process file locks
+except ImportError:  # pragma: no cover  (Windows: limiter works per process only)
+    fcntl = None
 
 try:
     import requests
@@ -57,9 +75,35 @@ try:
 except ImportError as _e:  # pragma: no cover
     raise ImportError("Missing packages on the Airflow worker. Run:  pip install requests beautifulsoup4") from _e
 
+
+# ============================================================
+# Tuning knobs that Airflow needs at parse time
+# ============================================================
+
+# How many scrape units run at the same time. More parallel tasks do NOT add
+# load on ECI: they all share the "Max Requests Per Second" budget. They help
+# because one task's slow PDF download no longer blocks the others.
+PARALLEL_TASKS = 4
+
+# A single unit (one election + type + state) is killed and retried if it
+# runs longer than this. Retries resume where the unit stopped.
+UNIT_TIME_LIMIT_HOURS = 12
+
+# If no request succeeds for this long (outside deliberate cool-downs), the
+# task is considered stuck and is restarted by Airflow.
+STALL_MINUTES = 45
+
+# Pause (seconds) applied to ALL tasks after each consecutive "slow down"
+# answer from ECI (429 / 503 / 403).
+COOLDOWNS = [30, 60, 120, 300, 600, 600]
+
+# (connect, read) timeouts in seconds - no request can hang forever.
+TIMEOUT_PAGE = (30, 120)
+TIMEOUT_FILE = (30, 300)
+
+
 BASE = "https://affidavit.eci.gov.in"
 LIST_PAGE = BASE + "/candidate-affidavit"
-STATE_VERSION = "2"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 
@@ -237,450 +281,6 @@ def parse_profile(html: str) -> dict:
             "other_files": sorted(set(extra)), "photo_url": photo}
 
 
-# --------------------------------------------------------------------------- #
-# scraper
-# --------------------------------------------------------------------------- #
-class Scraper:
-    def __init__(self, out: Path, delay: float, workers: int, pdf: bool, photos: bool):
-        self.out = out
-        self.data_dir = out / "_data"
-        self.state_dir = self.data_dir / "state"
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.delay = delay
-        self.workers = workers
-        self.pdf = pdf
-        self.photos = photos
-        self.token = ""
-        self._lock = threading.Lock()
-        self._tls = threading.local()
-        self.done_file = self.state_dir / "done_constituencies.txt"
-        vfile = self.state_dir / "version.txt"
-        if not vfile.exists() or vfile.read_text().strip() != STATE_VERSION:
-            # bookkeeping from an older version of this script: re-check everything
-            # (files already on disk are kept and are not downloaded again)
-            if self.done_file.exists():
-                self.done_file.replace(self.state_dir / "done_constituencies.old.txt")
-            vfile.write_text(STATE_VERSION)
-        self.done = set(self.done_file.read_text("utf-8").split("\n")) if self.done_file.exists() else set()
-        self._seen_noms = None
-        self.target_failed = False
-        self.rows_file = self.state_dir / "rows.jsonl"
-        self.verify_rows: list[dict] = []
-        self.main = self._new_session()
-        self.refresh_token()
-
-    # ---- http ------------------------------------------------------------- #
-    def _new_session(self) -> requests.Session:
-        s = requests.Session()
-        s.headers.update({"User-Agent": UA, "Referer": LIST_PAGE,
-                          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                          "Accept-Language": "en-IN,en;q=0.9"})
-        retry = Retry(total=8, connect=8, read=8, backoff_factor=3,
-                      status_forcelist=(429, 500, 502, 503, 504), respect_retry_after_header=True,
-                      allowed_methods=frozenset({"GET", "POST"}))
-        s.mount("https://", HTTPAdapter(max_retries=retry, pool_maxsize=max(4, self.workers * 2)))
-        return s
-
-    @property
-    def sess(self) -> requests.Session:
-        # one session per worker thread for file downloads; main thread uses self.main
-        if threading.current_thread() is threading.main_thread():
-            return self.main
-        s = getattr(self._tls, "s", None)
-        if s is None:
-            s = self._new_session()
-            s.cookies.update(self.main.cookies)
-            self._tls.s = s
-        return s
-
-    def reset_session(self):
-        with self._lock:
-            self.main = self._new_session()
-            self._tls = threading.local()
-        try:
-            self.refresh_token()
-        except Exception as e:
-            log.warning("Could not refresh session yet: %s", e)
-
-    def refresh_token(self):
-        r = self.main.get(LIST_PAGE, timeout=60)
-        r.raise_for_status()
-        m = re.search(r'name="csrf-token"\s+content="([^"]+)"', r.text)
-        if not m:
-            raise RuntimeError("Could not find CSRF token on the listing page")
-        self.token = m.group(1)
-        self.first_page_html = r.text
-
-    def get(self, url, **kw):
-        timeout = kw.pop("timeout", 90)
-        for attempt in range(4):
-            time.sleep(self.delay)
-            try:
-                r = self.sess.get(url, timeout=timeout, **kw)
-                if r.status_code in (403, 419) and "affidavit.eci.gov.in" in url and attempt < 3:
-                    # ECI's firewall temporarily blocks traffic it thinks is too fast
-                    wait = (2, 5, 10)[attempt] * 60
-                    log.warning("Site returned %s (temporary block). Pausing %d min, then retrying with a fresh session...",
-                                r.status_code, wait // 60)
-                    time.sleep(wait)
-                    self.reset_session()
-                    continue
-                r.raise_for_status()
-                return r
-            except (requests.ConnectionError, requests.Timeout, requests.exceptions.RetryError,
-                    requests.exceptions.ChunkedEncodingError) as e:
-                if attempt == 3:
-                    raise
-                wait = 60 * (attempt + 1)
-                log.warning("Server busy/unreachable (%s). Cooling down %ds...", type(e).__name__, wait)
-                time.sleep(wait)
-
-    def post(self, path, data):
-        for attempt in range(3):
-            time.sleep(self.delay)
-            r = self.main.post(BASE + path, data={"_token": self.token, **data},
-                               headers={"X-Requested-With": "XMLHttpRequest"}, timeout=60)
-            if r.status_code == 419:  # CSRF / session expired
-                log.info("Session expired, refreshing token")
-                self.refresh_token()
-                continue
-            if r.status_code == 403 and attempt < 2:
-                wait = (2, 5)[attempt] * 60
-                log.warning("Site returned 403 (temporary block). Pausing %d min...", wait // 60)
-                time.sleep(wait)
-                self.reset_session()
-                continue
-            r.raise_for_status()
-            return r.text
-        raise RuntimeError(f"POST {path} kept failing with 419")
-
-    # ---- dropdowns -------------------------------------------------------- #
-    def elections(self):
-        soup = BeautifulSoup(self.first_page_html, "html.parser")
-        sel = soup.find("select", id="electionType")
-        return [(o["value"].strip(), clean(o.get_text())) for o in sel.find_all("option") if o.get("value")]
-
-    def election_types(self, election_value):
-        return parse_options(self.post("/getAllElection", {"electionType": election_value}))
-
-    def states(self, t):
-        return parse_options(self.post("/getElectionState", {k: t[k] for k in ("electionId", "constType", "dbId", "ElectType")}))
-
-    def phases(self, t, st):
-        return parse_options(self.post("/getElectionPhase", {**{k: t[k] for k in ("electionId", "constType", "dbId", "ElectType")}, "st_code": st}))
-
-    def constituencies(self, t, st, phase):
-        return parse_options(self.post("/allConstListPhs", {**{k: t[k] for k in ("electionId", "constType", "dbId", "ElectType")},
-                                                           "st_code": st, "phaseid": phase}))
-
-    # ---- listing ---------------------------------------------------------- #
-    def list_candidates(self, params: dict) -> tuple[list[dict], int | None]:
-        """Every card on every page. Cards are NOT de-duplicated here: one person can
-        file several nominations that look identical on the list page; they are told
-        apart later by the nomination id on the profile page."""
-        cards, total, page, pages = [], None, 1, None
-        while page < 5000:
-            url = BASE + "/CandidateCustomFilter?" + urlencode({**params, "page": page})
-            res = parse_listing(self.get(url).text)
-            if total is None and res["total"] is not None:
-                total = res["total"]
-                pages = max(1, math.ceil(total / (len(res["cards"]) or 10)))
-            cards.extend(res["cards"])
-            if not res["cards"]:
-                break
-            if pages is not None:
-                if page >= pages:
-                    break
-            elif not res["has_next"]:
-                break
-            page += 1
-        if total is None:
-            total = len(cards)
-        return cards, total
-
-    # ---- candidate -------------------------------------------------------- #
-    def save_candidate(self, card: dict, ctx: dict, folder: Path) -> dict:
-        html = self.get(card["profile_url"]).text
-        prof = parse_profile(html)
-        nom = prof["hidden"].get("nomidHidden") or hashlib.md5(card_key(card).encode()).hexdigest()[:8]
-        if self._seen_noms is not None:
-            with self._lock:
-                if nom in self._seen_noms:
-                    return None  # same nomination listed twice
-                self._seen_noms.add(nom)
-        cdir = folder / safe_name(f"{card.get('name') or 'candidate'}__nom{nom}", 100)
-        cdir.mkdir(parents=True, exist_ok=True)
-        (cdir / "profile.html").write_text(html, "utf-8")
-
-        files = []
-        photo = prof["photo_url"] or card.get("photo_url")
-        if self.photos and photo:
-            ext = os.path.splitext(photo.split("?")[0])[1].lower() or ".jpg"
-            f = self.download(photo, cdir / f"photo{ext}", expect=None)
-            if f:
-                files.append(f.name)
-
-        for d in prof["documents"]:
-            target = cdir / d["file"]
-            if self.pdf and d["token"]:
-                url = d["direct_url"] or f"{BASE}/affidavit-pdf-download/{d['token']}"
-                f = self.download(url, target, expect=b"%PDF")
-                d["downloaded"] = bool(f)
-                if f:
-                    files.append(f.name)
-        for i, u in enumerate(prof["other_files"]):
-            name = safe_name(f"file{i+1}_" + os.path.basename(u.split("?")[0]), 120)
-            f = self.download(u if u.startswith("http") else BASE + u, cdir / name, expect=None)
-            if f:
-                files.append(f.name)
-
-        record = {**ctx, "listing": {k: v for k, v in card.items()}, **prof, "folder": str(cdir.relative_to(self.out))}
-        for d in record["documents"]:
-            d.pop("token", None)  # session-bound, useless later
-        (cdir / "profile.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), "utf-8")
-        return flatten(record)
-
-    def download(self, url: str, target: Path, expect: bytes | None) -> Path | None:
-        if target.exists() and target.stat().st_size > 0:
-            return target
-        part = target.with_suffix(target.suffix + ".part")
-        err = None
-        for attempt in range(4):
-            try:
-                time.sleep(self.delay)
-                with self.sess.get(url, stream=True, timeout=300) as r:
-                    r.raise_for_status()
-                    expected_len = int(r.headers.get("Content-Length") or 0)
-                    written = 0
-                    with open(part, "wb") as fh:
-                        first = True
-                        for chunk in r.iter_content(1 << 16):
-                            if first and expect and not chunk.startswith(expect):
-                                raise ValueError(f"not a {expect!r} file (got {chunk[:20]!r})")
-                            first = False
-                            fh.write(chunk)
-                            written += len(chunk)
-                    if expected_len and written < expected_len:
-                        raise IOError(f"incomplete: {written}/{expected_len} bytes")
-                os.replace(part, target)
-                return target
-            except requests.HTTPError as e:
-                err = e
-                if e.response is not None and e.response.status_code in (403, 404, 410):
-                    # the file is missing on ECI's own server (the site's Download button
-                    # fails too); record it and don't hold the constituency open for it
-                    log.warning("Not available on the ECI site (%s): %s", e.response.status_code, target)
-                    with self._lock:
-                        with open(self.data_dir / "unavailable_on_site.txt", "a", encoding="utf-8") as fh:
-                            fh.write(f"{target}\t{url}\t{e.response.status_code}\n")
-                    return None
-            except Exception as e:
-                err = e
-            try:
-                part.unlink(missing_ok=True)
-            except OSError:
-                pass
-            if attempt < 3:
-                wait = 30 * (attempt + 1)
-                log.info("Retrying %s in %ds (%s)", target.name, wait, str(err)[:80])
-                time.sleep(wait)
-        log.warning("Download failed %s -> %s: %s", url[:120], target.name, str(err)[:200])
-        self._mark_failed()
-        with self._lock:
-            with open(self.data_dir / "failed_downloads.txt", "a", encoding="utf-8") as fh:
-                fh.write(f"{target}\t{url}\t{err}\n")
-        return None
-
-    def _mark_failed(self):
-        with self._lock:
-            self.target_failed = True
-
-    # ---- orchestration ---------------------------------------------------- #
-    def run(self, election_filter=None, state_filter=None, list_only=False, election_values=None,
-            write_csv=True):
-        catalog = []
-        for ev, ename in self.elections():
-            if election_values is not None and ev not in election_values:
-                continue
-            if election_filter and election_filter.lower() not in ename.lower():
-                continue
-            log.info("=== Election: %s", ename)
-            e_entry = {"value": ev, "name": ename, "types": []}
-            catalog.append(e_entry)
-            for tv, tname in self.election_types(ev):
-                t = split_election_value(tv)
-                t_label = f"{t['constType']}-{t['ElectType']}"
-                t_entry = {"value": tv, "name": tname, "states": []}
-                e_entry["types"].append(t_entry)
-                for sv, sname in self.states(t):
-                    if state_filter and state_filter.lower() not in sname.lower():
-                        continue
-                    phases = self.phases(t, sv) or [("", "")]
-                    s_entry = {"value": sv, "name": sname, "phases": []}
-                    t_entry["states"].append(s_entry)
-                    for pv, pname in phases:
-                        consts = self.constituencies(t, sv, pv) if pv else []
-                        s_entry["phases"].append({"value": pv, "name": pname,
-                                                  "constituencies": [{"value": c, "name": n} for c, n in consts]})
-                        if list_only:
-                            continue
-                        base_params = {"electionType": ev, "election": tv, "states": sv}
-                        if pv:
-                            base_params["phase"] = pv
-                        ctx_base = {"election": ename, "election_type": tname, "state": sname, "state_code": sv,
-                                    "phase": pv}
-                        targets = consts or [("", "_all")]
-                        for cv, cname in targets:
-                            params = {**base_params, **({"constId": cv} if cv else {})}
-                            folder = (self.out / safe_name(ename) / safe_name(t_label) / safe_name(sname) /
-                                      (safe_name(f"Phase {pv}") if pv else "Phase _none") / safe_name(cname))
-                            try:
-                                self.process_target(params, {**ctx_base, "constituency": cname, "const_no": cv}, folder)
-                            except Exception as e:
-                                log.error("  %s: failed (%s) - skipped for now, will be retried on the next run", cname, e)
-                                self._seen_noms = None
-                    if not list_only:
-                        try:
-                            self.verify_state(ev, tv, sv, ename, tname, sname, t_label)
-                        except Exception as e:
-                            log.error("  state check %s failed (%s) - will be retried on the next run", sname, e)
-            (self.data_dir / "catalog" ).mkdir(exist_ok=True)
-            (self.data_dir / "catalog" / f"{safe_name(ename)}.json").write_text(
-                json.dumps(e_entry, ensure_ascii=False, indent=2), "utf-8")
-        if not list_only and write_csv:
-            self.write_csvs()
-        elif self.verify_rows:
-            self.write_verification()
-        log.info("Finished.")
-        return catalog
-
-    def process_target(self, params, ctx, folder):
-        key = json.dumps(params, sort_keys=True)
-        if key in self.done:
-            return
-        self.target_failed = False
-        self._seen_noms = set()
-        total = None
-        for rnd in range(3):  # extra rounds only while the site's count is not reached
-            cards, total = self.list_candidates(params)
-            before = len(self._seen_noms)
-            self.save_cards(cards, ctx, folder)
-            got = len(self._seen_noms)
-            log.info("  %s / %s / %s: %d nominations saved (site says %s)%s", ctx["state"], ctx["phase"] or "-",
-                     ctx["constituency"], got, total, f" [round {rnd+1}]" if rnd else "")
-            if total is None or got >= total or got == before:
-                break
-        got = len(self._seen_noms)
-        self._seen_noms = None
-        if got < (total or 0):
-            self.target_failed = True
-        self.verify_rows.append({**{k: ctx[k] for k in ("election", "election_type", "state", "phase", "constituency")},
-                                 "site_total": total, "collected": got, "ok": not self.target_failed})
-        if self.target_failed:
-            log.warning("  %s: incomplete, will be retried on the next run", ctx["constituency"])
-            return
-        with self._lock:
-            self.done.add(key)
-            with open(self.done_file, "a", encoding="utf-8") as fh:
-                fh.write(key + "\n")
-
-    def save_cards(self, cards, ctx, folder):
-        rows = []
-        with ThreadPoolExecutor(max_workers=self.workers) as ex:
-            futs = {ex.submit(self.save_candidate, c, ctx, folder): c for c in cards}
-            for f in as_completed(futs):
-                try:
-                    r = f.result()
-                    if r is not None:
-                        rows.append(r)
-                except Exception as e:
-                    self._mark_failed()
-                    log.error("Candidate failed %s: %s", futs[f].get("name"), e)
-                    with open(self.data_dir / "failed_candidates.txt", "a", encoding="utf-8") as fh:
-                        fh.write(json.dumps({**ctx, "card": futs[f], "error": str(e)}, ensure_ascii=False) + "\n")
-        with self._lock, open(self.rows_file, "a", encoding="utf-8") as fh:
-            for r in rows:
-                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
-
-    def verify_state(self, ev, tv, sv, ename, tname, sname, t_label):
-        """Safety net: list the whole state without phase/constituency filters and
-        pick up any candidate the constituency-level pass did not see."""
-        key = json.dumps({"verify": [ev, tv, sv]})
-        if key in self.done:
-            return
-        self.target_failed = False
-        cards, total = self.list_candidates({"electionType": ev, "election": tv, "states": sv})
-        # count unique saved nominations per listing key (rows.jsonl may repeat a folder across runs)
-        have, seen_f = Counter(), set()
-        if self.rows_file.exists():
-            with open(self.rows_file, encoding="utf-8") as fh:
-                for line in fh:
-                    r = json.loads(line)
-                    if (r.get("election") == ename and r.get("election_type") == tname
-                            and r.get("state") == sname and r.get("folder") not in seen_f):
-                        seen_f.add(r.get("folder"))
-                        have[r.get("_card_key")] += 1
-        short = Counter(card_key(c) for c in cards) - have
-        missing = []
-        for c in cards:
-            k = card_key(c)
-            if short[k] > 0:
-                missing.append(c)
-                short[k] -= 1
-        if missing:
-            log.info("  state check %s: %d candidate(s) not reached via constituency filters; saving them", sname, len(missing))
-            for c in missing:
-                cname = c.get("constituency") or "_unassigned"
-                folder = self.out / safe_name(ename) / safe_name(t_label) / safe_name(sname) / "_found_by_state_check" / safe_name(cname)
-                self.save_cards([c], {"election": ename, "election_type": tname, "state": sname, "state_code": sv,
-                                      "phase": "", "constituency": cname, "const_no": ""}, folder)
-        self.verify_rows.append({"election": ename, "election_type": tname, "state": sname, "phase": "ALL",
-                                 "constituency": "ALL (state total)", "site_total": total,
-                                 "collected": sum(have.values()) + len(missing),
-                                 "ok": (sum(have.values()) + len(missing)) >= (total or 0)})
-        if self.target_failed:
-            return  # retry the state check next run
-        with self._lock:
-            self.done.add(key)
-            with open(self.done_file, "a", encoding="utf-8") as fh:
-                fh.write(key + "\n")
-
-    def write_csvs(self):
-        rows = []
-        if self.rows_file.exists():
-            with open(self.rows_file, encoding="utf-8") as fh:
-                by_folder = {}
-                for l in fh:
-                    if l.strip():
-                        r = json.loads(l)
-                        by_folder[r.get("folder") or id(r)] = r
-                rows = list(by_folder.values())
-        if rows:
-            fields = []
-            for r in rows:
-                for k in r:
-                    if k not in fields:
-                        fields.append(k)
-            write_csv(self.data_dir / "candidates_all.csv", rows, fields)
-            by_e: dict[str, list] = {}
-            for r in rows:
-                by_e.setdefault(r.get("election", "_"), []).append(r)
-            for e, rs in by_e.items():
-                write_csv(self.out / safe_name(e) / "candidates.csv", rs, fields)
-        self.write_verification()
-        log.info("CSV written: %d candidates", len(rows))
-
-    def write_verification(self):
-        if self.verify_rows:
-            vf = self.data_dir / "verification_report.csv"
-            new = not vf.exists()
-            with open(vf, "a", newline="", encoding="utf-8-sig") as fh:
-                w = csv.DictWriter(fh, fieldnames=list(self.verify_rows[0]))
-                if new:
-                    w.writeheader()
-                w.writerows(self.verify_rows)
-            self.verify_rows = []
-
 
 def card_key(c: dict) -> str:
     return "|".join([c.get("name", ""), c.get("party", ""), c.get("constituency", ""),
@@ -715,6 +315,534 @@ def write_csv(path: Path, rows: list[dict], fields: list[str]):
         w.writerows(rows)
 
 
+
+AFFIDAVIT_HOST = urlparse(BASE).hostname
+
+
+# --------------------------------------------------------------------------- #
+# shared rate limiter (works across parallel Airflow task processes)
+# --------------------------------------------------------------------------- #
+class SharedRateLimiter:
+    """One request budget per website, shared by every process that uses the
+    same folder. Each call to wait() reserves the next free time slot under an
+    exclusive file lock, then sleeps until that slot. cooldown() pushes every
+    future slot for that website out, so all tasks pause together."""
+
+    def __init__(self, folder: Path, requests_per_second: float):
+        self.folder = folder
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.interval = 1.0 / max(0.05, float(requests_per_second))
+        self._thread_lock = threading.Lock()
+
+    def _update(self, host: str, fn):
+        path = self.folder / f"{re.sub(r'[^A-Za-z0-9]+', '_', host or 'default')}.json"
+        with self._thread_lock:
+            with open(path, "a+", encoding="utf-8") as fh:
+                if fcntl:
+                    fcntl.flock(fh, fcntl.LOCK_EX)
+                try:
+                    fh.seek(0)
+                    try:
+                        st = json.loads(fh.read() or "{}")
+                    except ValueError:
+                        st = {}
+                    st.setdefault("next", 0.0)
+                    st.setdefault("cooldown_until", 0.0)
+                    result = fn(st, time.time())
+                    fh.seek(0)
+                    fh.truncate()
+                    fh.write(json.dumps(st))
+                    fh.flush()
+                finally:
+                    if fcntl:
+                        fcntl.flock(fh, fcntl.LOCK_UN)
+        return result
+
+    def wait(self, host: str) -> float:
+        def reserve(st, now):
+            start = max(now, st["next"], st["cooldown_until"])
+            # small jitter so requests don't arrive in a perfectly regular rhythm
+            st["next"] = start + self.interval * random.uniform(0.9, 1.3)
+            return start - now
+        total = 0.0
+        while True:
+            delay = self._update(host, reserve)
+            if delay > 0:
+                time.sleep(delay)
+                total += delay
+            # a cool-down may have started while we slept: then wait again
+            if self.cooldown_remaining(host) <= 0:
+                return total
+
+    def cooldown(self, host: str, seconds: float):
+        def push(st, now):
+            st["cooldown_until"] = max(st["cooldown_until"], now + seconds)
+            st["next"] = max(st["next"], st["cooldown_until"])
+        self._update(host, push)
+
+    def cooldown_remaining(self, host: str) -> float:
+        def peek(st, now):
+            return max(0.0, st["cooldown_until"] - now)
+        return self._update(host, peek)
+
+
+class GaveUp(RuntimeError):
+    pass
+
+
+# --------------------------------------------------------------------------- #
+# scraper
+# --------------------------------------------------------------------------- #
+class Scraper:
+    def __init__(self, out: Path, workers: int, pdf: bool, photos: bool,
+                 limiter: SharedRateLimiter, unit_key: str | None = None,
+                 previous_run: Path | None = None):
+        self.out = out
+        self.data_dir = out / "_data"
+        self.state_dir = self.data_dir / "state" / "units" / unit_key if unit_key else self.data_dir / "state"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.workers = max(1, workers)
+        self.pdf = pdf
+        self.photos = photos
+        self.limiter = limiter
+        self.previous_run = previous_run if previous_run and previous_run.is_dir() else None
+        self.token = ""
+        self.first_page_html = ""
+        self._lock = threading.Lock()
+        self._tls = threading.local()
+        self.done_file = self.state_dir / "done.txt"
+        self.done = set(self.done_file.read_text("utf-8").split("\n")) if self.done_file.exists() else set()
+        self.rows_file = self.state_dir / "rows.jsonl"
+        self.verify_file = self.state_dir / "verification.csv"
+        self._seen_noms = None
+        self.target_failed = False
+        self.verify_rows: list[dict] = []
+        self.last_progress = time.time()
+        self.reused_files = 0
+        self.main = self._new_session()
+        self.refresh_token()
+
+    # ---- http ------------------------------------------------------------- #
+    def _new_session(self) -> requests.Session:
+        s = requests.Session()
+        s.headers.update({"User-Agent": UA, "Referer": LIST_PAGE,
+                          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                          "Accept-Language": "en-IN,en;q=0.9"})
+        # only low-level connection retries here; "slow down" answers are handled
+        # by _request so that every retry also goes through the shared budget
+        retry = Retry(total=3, connect=3, read=2, status=0, backoff_factor=2,
+                      respect_retry_after_header=False, allowed_methods=frozenset({"GET", "POST"}))
+        s.mount("https://", HTTPAdapter(max_retries=retry, pool_maxsize=max(4, self.workers * 2)))
+        return s
+
+    @property
+    def sess(self) -> requests.Session:
+        if threading.current_thread() is threading.main_thread():
+            return self.main
+        s = getattr(self._tls, "s", None)
+        if s is None:
+            s = self._new_session()
+            s.cookies.update(self.main.cookies)
+            self._tls.s = s
+        return s
+
+    def reset_session(self):
+        with self._lock:
+            self.main = self._new_session()
+            self._tls = threading.local()
+        try:
+            self.refresh_token()
+        except Exception as e:
+            log.warning("Could not refresh session yet: %s", e)
+
+    def _request(self, method: str, url: str, *, data: dict | None = None, stream=False,
+                 timeout=TIMEOUT_PAGE, max_attempts=len(COOLDOWNS), main=False,
+                 reset_on_403=True) -> requests.Response:
+        """Every HTTP request goes through here: shared budget, global cool-down
+        on 'slow down' answers, hard timeouts."""
+        host = urlparse(url).hostname
+        last = None
+        for attempt in range(max_attempts):
+            self.limiter.wait(host)
+            s = self.main if main else self.sess
+            headers = {"X-Requested-With": "XMLHttpRequest"} if method == "POST" else None
+            if data is not None and "_token" in data:
+                data["_token"] = self.token
+            try:
+                r = s.request(method, url, data=data, headers=headers, timeout=timeout, stream=stream)
+            except (requests.ConnectionError, requests.Timeout,
+                    requests.exceptions.ChunkedEncodingError, requests.exceptions.RetryError) as e:
+                last = e
+                wait = COOLDOWNS[min(attempt, len(COOLDOWNS) - 1)]
+                log.warning("Network problem with %s (%s). Waiting %ds...", host, type(e).__name__, wait)
+                time.sleep(wait)
+                continue
+
+            slow_down = r.status_code in (429, 503) or (r.status_code == 403 and host == AFFIDAVIT_HOST)
+            if slow_down:
+                retry_after = r.headers.get("Retry-After", "")
+                wait = COOLDOWNS[min(attempt, len(COOLDOWNS) - 1)]
+                if retry_after.isdigit():
+                    wait = max(wait, min(int(retry_after), 900))
+                r.close()
+                # pause EVERY parallel task for this website, not just this one
+                self.limiter.cooldown(host, wait)
+                self.last_progress = time.time() + wait
+                log.warning("ECI answered %s for %s - all tasks pause %ds", r.status_code, host, wait)
+                if r.status_code == 403 and reset_on_403:
+                    self.reset_session()
+                last = requests.HTTPError(f"{r.status_code} from {host}", response=r)
+                continue
+
+            if r.status_code == 419 and method == "POST":  # CSRF token expired
+                r.close()
+                self.refresh_token()
+                continue
+
+            self.last_progress = time.time()
+            return r
+        raise GaveUp(f"Gave up on {url[:120]} after {max_attempts} attempts: {last}")
+
+    def refresh_token(self):
+        r = self._request("GET", LIST_PAGE, main=True, reset_on_403=False)
+        r.raise_for_status()
+        m = re.search(r'name="csrf-token"\s+content="([^"]+)"', r.text)
+        if not m:
+            raise RuntimeError("Could not find CSRF token on the listing page")
+        self.token = m.group(1)
+        self.first_page_html = r.text
+
+    def get(self, url):
+        r = self._request("GET", url)
+        r.raise_for_status()
+        return r
+
+    def post(self, path, data):
+        r = self._request("POST", BASE + path, data={"_token": self.token, **data}, main=True)
+        r.raise_for_status()
+        return r.text
+
+    # ---- dropdowns -------------------------------------------------------- #
+    def elections(self):
+        soup = BeautifulSoup(self.first_page_html, "html.parser")
+        sel = soup.find("select", id="electionType")
+        return [(o["value"].strip(), clean(o.get_text())) for o in sel.find_all("option") if o.get("value")]
+
+    def election_types(self, election_value):
+        return parse_options(self.post("/getAllElection", {"electionType": election_value}))
+
+    def states(self, t):
+        return parse_options(self.post("/getElectionState", {k: t[k] for k in ("electionId", "constType", "dbId", "ElectType")}))
+
+    def phases(self, t, st):
+        return parse_options(self.post("/getElectionPhase", {**{k: t[k] for k in ("electionId", "constType", "dbId", "ElectType")}, "st_code": st}))
+
+    def constituencies(self, t, st, phase):
+        return parse_options(self.post("/allConstListPhs", {**{k: t[k] for k in ("electionId", "constType", "dbId", "ElectType")},
+                                                           "st_code": st, "phaseid": phase}))
+
+    # ---- listing ---------------------------------------------------------- #
+    def list_candidates(self, params: dict) -> tuple[list[dict], int | None]:
+        cards, total, page, pages = [], None, 1, None
+        while page < 5000:
+            url = BASE + "/CandidateCustomFilter?" + urlencode({**params, "page": page})
+            res = parse_listing(self.get(url).text)
+            if total is None and res["total"] is not None:
+                total = res["total"]
+                pages = max(1, math.ceil(total / (len(res["cards"]) or 10)))
+            cards.extend(res["cards"])
+            if not res["cards"]:
+                break
+            if pages is not None:
+                if page >= pages:
+                    break
+            elif not res["has_next"]:
+                break
+            page += 1
+        if total is None:
+            total = len(cards)
+        return cards, total
+
+    # ---- candidate -------------------------------------------------------- #
+    def save_candidate(self, card: dict, ctx: dict, folder: Path) -> dict | None:
+        html = self.get(card["profile_url"]).text
+        prof = parse_profile(html)
+        nom = prof["hidden"].get("nomidHidden") or hashlib.md5(card_key(card).encode()).hexdigest()[:8]
+        if self._seen_noms is not None:
+            with self._lock:
+                if nom in self._seen_noms:
+                    return None  # same nomination listed twice
+                self._seen_noms.add(nom)
+        cdir = folder / safe_name(f"{card.get('name') or 'candidate'}__nom{nom}", 100)
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / "profile.html").write_text(html, "utf-8")
+
+        photo = prof["photo_url"] or card.get("photo_url")
+        if self.photos and photo:
+            ext = os.path.splitext(photo.split("?")[0])[1].lower() or ".jpg"
+            self.download(photo, cdir / f"photo{ext}", expect=None)
+
+        for d in prof["documents"]:
+            target = cdir / d["file"]
+            if self.pdf and d["token"]:
+                url = d["direct_url"] or f"{BASE}/affidavit-pdf-download/{d['token']}"
+                d["downloaded"] = bool(self.download(url, target, expect=b"%PDF"))
+        for i, u in enumerate(prof["other_files"]):
+            name = safe_name(f"file{i+1}_" + os.path.basename(u.split("?")[0]), 120)
+            self.download(u if u.startswith("http") else BASE + u, cdir / name, expect=None)
+
+        record = {**ctx, "listing": dict(card), **prof, "folder": str(cdir.relative_to(self.out))}
+        for d in record["documents"]:
+            d.pop("token", None)
+        (cdir / "profile.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), "utf-8")
+        return flatten(record)
+
+    def _reuse_from_previous_run(self, target: Path, expect: bytes | None) -> bool:
+        """Hard-link (or copy) the same file from the previous run instead of downloading it."""
+        if not self.previous_run:
+            return False
+        src = self.previous_run / target.relative_to(self.out)
+        try:
+            if not src.is_file() or src.stat().st_size == 0:
+                return False
+            if expect:
+                with open(src, "rb") as fh:
+                    if not fh.read(len(expect)).startswith(expect):
+                        return False
+            try:
+                os.link(src, target)          # no extra disk space, survives rotation of the old run
+            except OSError:
+                shutil.copy2(src, target)
+            with self._lock:
+                self.reused_files += 1
+            return True
+        except OSError:
+            return False
+
+    def download(self, url: str, target: Path, expect: bytes | None) -> Path | None:
+        if target.exists() and target.stat().st_size > 0:
+            return target
+        if self._reuse_from_previous_run(target, expect):
+            return target
+        part = target.with_suffix(target.suffix + ".part")
+        err = None
+        for attempt in range(3):
+            try:
+                with self._request("GET", url, stream=True, timeout=TIMEOUT_FILE) as r:
+                    if r.status_code in (404, 410):
+                        # missing on ECI's own server (the site's Download button fails too)
+                        log.warning("Not available on the ECI site (%s): %s", r.status_code, target)
+                        with self._lock, open(self.data_dir / "unavailable_on_site.txt", "a", encoding="utf-8") as fh:
+                            fh.write(f"{target}\t{url}\t{r.status_code}\n")
+                        return None
+                    r.raise_for_status()
+                    expected_len = int(r.headers.get("Content-Length") or 0)
+                    written = 0
+                    with open(part, "wb") as fh:
+                        first = True
+                        for chunk in r.iter_content(1 << 16):
+                            if first and expect and not chunk.startswith(expect):
+                                raise ValueError(f"not a {expect!r} file (got {chunk[:20]!r})")
+                            first = False
+                            fh.write(chunk)
+                            written += len(chunk)
+                            self.last_progress = time.time()
+                    if expected_len and written < expected_len:
+                        raise IOError(f"incomplete: {written}/{expected_len} bytes")
+                os.replace(part, target)
+                return target
+            except GaveUp as e:
+                err = e
+                break
+            except Exception as e:
+                err = e
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            time.sleep(15 * (attempt + 1))
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        log.warning("Download failed %s -> %s: %s", url[:120], target.name, str(err)[:200])
+        self._mark_failed()
+        with self._lock, open(self.data_dir / "failed_downloads.txt", "a", encoding="utf-8") as fh:
+            fh.write(f"{target}\t{url}\t{err}\n")
+        return None
+
+    def _mark_failed(self):
+        with self._lock:
+            self.target_failed = True
+
+    # ---- stall watchdog ---------------------------------------------------- #
+    def start_watchdog(self, stall_seconds: int):
+        """If nothing succeeds for `stall_seconds` (deliberate cool-downs excluded),
+        exit the task process so Airflow marks it failed and retries it."""
+        def watch():
+            while True:
+                time.sleep(60)
+                idle = time.time() - self.last_progress
+                if idle > stall_seconds and self.limiter.cooldown_remaining(AFFIDAVIT_HOST) == 0:
+                    log.error("No progress for %d min - task looks stuck, exiting so Airflow retries it.",
+                              idle // 60)
+                    for h in log.handlers:
+                        try:
+                            h.flush()
+                        except Exception:
+                            pass
+                    os._exit(3)
+        threading.Thread(target=watch, daemon=True, name="stall-watchdog").start()
+
+    # ---- one unit = election + type + state -------------------------------- #
+    def run_unit(self, unit: dict, list_only: bool = False):
+        ev, ename = unit["election_value"], unit["election_name"]
+        tv, tname = unit["type_value"], unit["type_name"]
+        sv, sname = unit["state_value"], unit["state_name"]
+        t = split_election_value(tv)
+        t_label = f"{t['constType']}-{t['ElectType']}"
+        log.info("=== %s / %s / %s", ename, tname, sname)
+
+        phases = self.phases(t, sv) or [("", "")]
+        unit_catalog = {**unit, "phases": []}
+        for pv, pname in phases:
+            consts = self.constituencies(t, sv, pv) if pv else []
+            unit_catalog["phases"].append({"value": pv, "name": pname,
+                                           "constituencies": [{"value": c, "name": n} for c, n in consts]})
+            if list_only:
+                continue
+            base_params = {"electionType": ev, "election": tv, "states": sv}
+            if pv:
+                base_params["phase"] = pv
+            ctx_base = {"election": ename, "election_type": tname, "state": sname, "state_code": sv, "phase": pv}
+            for cv, cname in (consts or [("", "_all")]):
+                params = {**base_params, **({"constId": cv} if cv else {})}
+                folder = (self.out / safe_name(ename) / safe_name(t_label) / safe_name(sname) /
+                          (safe_name(f"Phase {pv}") if pv else "Phase _none") / safe_name(cname))
+                try:
+                    self.process_target(params, {**ctx_base, "constituency": cname, "const_no": cv}, folder)
+                except Exception as e:
+                    log.error("  %s: failed (%s) - will be retried", cname, e)
+                    self._seen_noms = None
+                    self.target_failed = True
+        (self.state_dir / "catalog.json").write_text(json.dumps(unit_catalog, ensure_ascii=False, indent=2), "utf-8")
+        if not list_only:
+            self.verify_state(ev, tv, sv, ename, tname, sname, t_label)
+        self.write_verification()
+        return unit_catalog
+
+    def unit_incomplete(self) -> list[str]:
+        """Constituencies of this unit that are still incomplete (retried on the next attempt)."""
+        bad = []
+        if self.verify_file.exists():
+            latest = {}
+            with open(self.verify_file, encoding="utf-8-sig") as fh:
+                for r in csv.DictReader(fh):
+                    latest[(r["phase"], r["constituency"])] = r["ok"] == "True"
+            bad = [c for (p, c), ok in latest.items() if not ok]
+        return bad
+
+    def process_target(self, params, ctx, folder):
+        key = json.dumps(params, sort_keys=True)
+        if key in self.done:
+            return
+        self.target_failed = False
+        self._seen_noms = set()
+        total = None
+        for rnd in range(3):
+            cards, total = self.list_candidates(params)
+            before = len(self._seen_noms)
+            self.save_cards(cards, ctx, folder)
+            got = len(self._seen_noms)
+            log.info("  %s / %s / %s: %d nominations saved (site says %s)%s", ctx["state"], ctx["phase"] or "-",
+                     ctx["constituency"], got, total, f" [round {rnd+1}]" if rnd else "")
+            if total is None or got >= total or got == before:
+                break
+        got = len(self._seen_noms)
+        self._seen_noms = None
+        if got < (total or 0):
+            self.target_failed = True
+        self.verify_rows.append({**{k: ctx[k] for k in ("election", "election_type", "state", "phase", "constituency")},
+                                 "site_total": total, "collected": got, "ok": not self.target_failed})
+        if self.target_failed:
+            log.warning("  %s: incomplete, will be retried", ctx["constituency"])
+            return
+        with self._lock:
+            self.done.add(key)
+            with open(self.done_file, "a", encoding="utf-8") as fh:
+                fh.write(key + "\n")
+
+    def save_cards(self, cards, ctx, folder):
+        rows = []
+        with ThreadPoolExecutor(max_workers=self.workers) as ex:
+            futs = {ex.submit(self.save_candidate, c, ctx, folder): c for c in cards}
+            for f in as_completed(futs):
+                try:
+                    r = f.result()
+                    if r is not None:
+                        rows.append(r)
+                except Exception as e:
+                    self._mark_failed()
+                    log.error("Candidate failed %s: %s", futs[f].get("name"), e)
+                    with self._lock, open(self.data_dir / "failed_candidates.txt", "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({**ctx, "card": futs[f], "error": str(e)}, ensure_ascii=False) + "\n")
+        with self._lock, open(self.rows_file, "a", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    def verify_state(self, ev, tv, sv, ename, tname, sname, t_label):
+        """Safety net: list the whole state without phase/constituency filters and
+        pick up any candidate the constituency-level pass did not see."""
+        key = json.dumps({"verify": [ev, tv, sv]})
+        if key in self.done:
+            return
+        self.target_failed = False
+        cards, total = self.list_candidates({"electionType": ev, "election": tv, "states": sv})
+        have, seen_f = Counter(), set()
+        if self.rows_file.exists():
+            with open(self.rows_file, encoding="utf-8") as fh:
+                for line in fh:
+                    r = json.loads(line)
+                    if r.get("folder") not in seen_f:
+                        seen_f.add(r.get("folder"))
+                        have[r.get("_card_key")] += 1
+        short = Counter(card_key(c) for c in cards) - have
+        missing = []
+        for c in cards:
+            k = card_key(c)
+            if short[k] > 0:
+                missing.append(c)
+                short[k] -= 1
+        if missing:
+            log.info("  state check %s: %d candidate(s) not reached via constituency filters; saving them", sname, len(missing))
+            for c in missing:
+                cname = c.get("constituency") or "_unassigned"
+                folder = self.out / safe_name(ename) / safe_name(t_label) / safe_name(sname) / "_found_by_state_check" / safe_name(cname)
+                self.save_cards([c], {"election": ename, "election_type": tname, "state": sname, "state_code": sv,
+                                      "phase": "", "constituency": cname, "const_no": ""}, folder)
+        collected = sum(have.values()) + len(missing)
+        ok = collected >= (total or 0) and not self.target_failed
+        self.verify_rows.append({"election": ename, "election_type": tname, "state": sname, "phase": "ALL",
+                                 "constituency": "ALL (state total)", "site_total": total,
+                                 "collected": collected, "ok": ok})
+        if not ok:
+            return
+        with self._lock:
+            self.done.add(key)
+            with open(self.done_file, "a", encoding="utf-8") as fh:
+                fh.write(key + "\n")
+
+    def write_verification(self):
+        if self.verify_rows:
+            new = not self.verify_file.exists()
+            with open(self.verify_file, "a", newline="", encoding="utf-8-sig") as fh:
+                w = csv.DictWriter(fh, fieldnames=list(self.verify_rows[0]))
+                if new:
+                    w.writeheader()
+                w.writerows(self.verify_rows)
+            self.verify_rows = []
+
+
 # ============================================================
 # DAG
 # ============================================================
@@ -724,7 +852,6 @@ from airflow.decorators import task
 from airflow.models.param import Param
 
 from datetime import datetime, timedelta
-import shutil
 
 
 RUN_PREFIX = "eci_affidavit_run"
@@ -743,11 +870,29 @@ def list_run_folders(base: Path) -> list[Path]:
     return [p for _, p in sorted(runs)]
 
 
-def _setup_logging(out: Path):
-    """Send the scraper's log to the Airflow task log AND to _data/scrape.log."""
-    (out / "_data").mkdir(parents=True, exist_ok=True)
+def rotate_run_folders(base: Path, keep: int, protect: set[Path]) -> list[Path]:
+    """Delete the oldest run folders so only `keep` remain. Folders in `protect` are never deleted."""
+    protect = {p.resolve() for p in protect if p}
+    deleted = []
+    runs = list_run_folders(base)
+    for old in runs[:-keep] if len(runs) > keep else []:
+        if old.resolve() in protect or old.resolve().parent != base.resolve():
+            continue
+        print(f"Deleting old run folder: {old}")
+        shutil.rmtree(old, ignore_errors=True)
+        deleted.append(old)
+    return deleted
+
+
+def _setup_logging(out: Path, name: str = "scrape"):
+    """Scraper log goes to the Airflow task log AND to _data/logs/<name>.log."""
+    logs = out / "_data" / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
     log.setLevel(logging.INFO)
-    log_file = str(out / "_data" / "scrape.log")
+    log_file = str(logs / f"{name}.log")
+    for h in list(log.handlers):
+        if isinstance(h, logging.FileHandler) and getattr(h, "baseFilename", "") != log_file:
+            log.removeHandler(h)
     if not any(isinstance(h, logging.FileHandler) and getattr(h, "baseFilename", "") == log_file
                for h in log.handlers):
         fh = logging.FileHandler(log_file, encoding="utf-8")
@@ -755,16 +900,12 @@ def _setup_logging(out: Path):
         log.addHandler(fh)
 
 
-def _make_scraper(params, run_dir: str) -> "Scraper":
-    out = Path(run_dir)
-    _setup_logging(out)
-    return Scraper(
-        out,
-        delay=float(params["delay_seconds"]),
-        workers=max(1, int(params["workers"])),
-        pdf=bool(params["download_pdfs"]),
-        photos=bool(params["download_photos"]),
-    )
+def _limiter(params, run_dir: Path) -> SharedRateLimiter:
+    return SharedRateLimiter(run_dir / "_data" / "ratelimit", float(params["max_requests_per_second"]))
+
+
+def _unit_key(unit: dict) -> str:
+    return safe_name(f"{unit['election_value']}__{unit['type_value']}__{unit['state_value']}", 120)
 
 
 with DAG(
@@ -779,10 +920,9 @@ with DAG(
     max_active_runs=1,
 
     default_args={
-        # the ECI site is flaky: a failed election is retried later and the
-        # scraper resumes from where it stopped (finished work is skipped)
+        # a failed unit is retried later and resumes where it stopped
         "retries": 3,
-        "retry_delay": timedelta(minutes=15),
+        "retry_delay": timedelta(minutes=10),
     },
 
     tags=[
@@ -846,29 +986,46 @@ with DAG(
             description="Download every candidate photo.",
         ),
 
-        "workers": Param(
-            default=1,
+        "reuse_previous_run": Param(
+            default=True,
+            type="boolean",
+            title="Reuse Files From Previous Run",
+            description=(
+                "Hard-link photos/PDFs that the previous run already downloaded instead of "
+                "downloading them again. Much faster and far fewer requests to ECI."
+            ),
+        ),
+
+        "max_requests_per_second": Param(
+            default=1.5,
+            type="number",
+            minimum=0.1,
+            maximum=5,
+            title="Max Requests Per Second",
+            description=(
+                "TOTAL requests per second to each ECI website, shared by all parallel tasks. "
+                "This is the load ECI sees. Lower it if you see 'all tasks pause' warnings often."
+            ),
+        ),
+
+        "threads_per_task": Param(
+            default=2,
             type="integer",
             minimum=1,
             maximum=4,
-            title="Parallel Downloads",
-            description="Candidates processed in parallel. Keep low to avoid ECI blocking.",
-        ),
-
-        "delay_seconds": Param(
-            default=1.0,
-            type="number",
-            minimum=0,
-            title="Delay Between Requests",
-            description="Seconds to wait between requests to the ECI site.",
+            title="Threads Per Task",
+            description=(
+                "Candidates fetched at once inside each parallel task. Does not raise the load on "
+                "ECI (the shared budget above caps it); it only keeps slow downloads from blocking."
+            ),
         ),
     },
 ) as dag:
 
     @task
     def prepare_run_folder(**context):
-        """Create this run's folder and delete the oldest run folders,
-        keeping only the latest `runs_to_keep` (this run included)."""
+        """Create this run's folder, remember the previous run (for file reuse)
+        and delete run folders beyond `runs_to_keep`."""
 
         params = context["params"]
         base = Path(params["target_directory"]).expanduser()
@@ -879,125 +1036,183 @@ with DAG(
 
         base.mkdir(parents=True, exist_ok=True)
 
-        # Folder name: only A-Z a-z 0-9 _   e.g. eci_affidavit_run_20261125_102300_1795408380
+        existing = list_run_folders(base)
+        previous_run = existing[-1] if existing else None
+
+        # Folder name: only A-Z a-z 0-9 _   e.g. eci_affidavit_run_20261202_110600_1795930560
         now = datetime.now()
         unix_ts = int(now.timestamp())
         run_dir = base / f"{RUN_PREFIX}_{now.strftime('%Y%m%d_%H%M%S')}_{unix_ts}"
-        while run_dir.exists():  # two triggers in the same second
+        while run_dir.exists():
             unix_ts += 1
             run_dir = base / f"{RUN_PREFIX}_{now.strftime('%Y%m%d_%H%M%S')}_{unix_ts}"
         run_dir.mkdir()
-        print(f"Run folder: {run_dir}")
+        print(f"Run folder      : {run_dir}")
+        print(f"Previous run    : {previous_run or '-'}")
 
-        # Rotation: keep the newest `keep` folders, delete the rest.
-        # Only folders matching the run-folder name pattern are ever touched.
-        runs = list_run_folders(base)
-        to_delete = [p for p in runs[:-keep] if p.resolve() != run_dir.resolve()]
-        for old in to_delete:
-            if old.resolve().parent != base.resolve():
-                continue
-            print(f"Deleting old run folder: {old}")
-            shutil.rmtree(old)
+        # The previous run is protected until this run finishes (its files are reused);
+        # build_csv_reports does the final rotation.
+        rotate_run_folders(base, keep, protect={run_dir, previous_run})
 
-        kept = list_run_folders(base)
-        print(f"Run folders kept ({len(kept)}/{keep}):")
-        for p in kept:
-            print(f"  {p.name}")
+        print(f"Run folders now : {[p.name for p in list_run_folders(base)]}")
 
-        return str(run_dir)
+        return {
+            "run_dir": str(run_dir),
+            "previous_run": str(previous_run) if (previous_run and params["reuse_previous_run"]) else None,
+        }
 
     @task
-    def discover_elections(run_dir: str, **context):
-        """Read the Election dropdown and return the elections to scrape."""
+    def discover_units(run_info: dict, **context):
+        """Read the Election / Type / State dropdowns and return one unit per
+        election + type + state."""
 
         params = context["params"]
-        scraper = _make_scraper(params, run_dir)
+        run_dir = Path(run_info["run_dir"])
+        _setup_logging(run_dir, "discover")
+        scraper = Scraper(run_dir, workers=1, pdf=False, photos=False,
+                          limiter=_limiter(params, run_dir), unit_key="_discover")
 
-        wanted = (params["election_filter"] or "").strip().lower()
+        e_filter = (params["election_filter"] or "").strip().lower()
+        s_filter = (params["state_filter"] or "").strip().lower()
 
-        elections = [
-            {"value": value, "name": name}
-            for value, name in scraper.elections()
-            if not wanted or wanted in name.lower()
-        ]
+        units = []
+        for ev, ename in scraper.elections():
+            if e_filter and e_filter not in ename.lower():
+                continue
+            for tv, tname in scraper.election_types(ev):
+                t = split_election_value(tv)
+                for sv, sname in scraper.states(t):
+                    if s_filter and s_filter not in sname.lower():
+                        continue
+                    units.append({
+                        "election_value": ev, "election_name": ename,
+                        "type_value": tv, "type_name": tname,
+                        "state_value": sv, "state_name": sname,
+                    })
 
-        if not elections:
+        if not units:
             raise ValueError(
-                f"No election matches the filter '{params['election_filter']}'."
+                f"Nothing matches election filter '{params['election_filter']}' "
+                f"and state filter '{params['state_filter']}'."
             )
 
-        print(f"{len(elections)} election(s) to scrape:")
-        for e in elections:
-            print(f"  {e['name']}  ({e['value']})")
+        (run_dir / "_data" / "units.json").write_text(json.dumps(units, ensure_ascii=False, indent=2), "utf-8")
+        print(f"{len(units)} unit(s) to scrape, {PARALLEL_TASKS} at a time:")
+        for u in units:
+            print(f"  {u['election_name']} / {u['type_name']} / {u['state_name']}")
 
-        return elections
+        return units
 
     @task(
-        # one election at a time: the scraper's resume files are shared and
-        # the ECI site blocks traffic that is too fast
-        max_active_tis_per_dag=1,
-        execution_timeout=None,
+        # several units in parallel; they all share one request budget per website
+        max_active_tis_per_dag=PARALLEL_TASKS,
+        execution_timeout=timedelta(hours=UNIT_TIME_LIMIT_HOURS),
     )
-    def scrape_election(election: dict, run_dir: str, **context):
-        """Scrape every type / state / phase / constituency of one election.
-        Retries of this run resume inside the same run folder."""
+    def scrape_unit(unit: dict, run_info: dict, **context):
+        """Scrape one election + type + state. Retries resume where it stopped."""
 
         params = context["params"]
-        scraper = _make_scraper(params, run_dir)
+        run_dir = Path(run_info["run_dir"])
+        key = _unit_key(unit)
+        _setup_logging(run_dir, key)
 
-        print(f"Scraping election: {election['name']}")
-
-        scraper.run(
-            election_filter=None,
-            state_filter=(params["state_filter"] or None),
-            election_values={election["value"]},
-            write_csv=False,
+        scraper = Scraper(
+            run_dir,
+            workers=int(params["threads_per_task"]),
+            pdf=bool(params["download_pdfs"]),
+            photos=bool(params["download_photos"]),
+            limiter=_limiter(params, run_dir),
+            unit_key=key,
+            previous_run=Path(run_info["previous_run"]) if run_info.get("previous_run") else None,
         )
+        scraper.start_watchdog(STALL_MINUTES * 60)
 
-        incomplete_file = scraper.data_dir / "verification_report.csv"
-        print(f"Finished: {election['name']}")
-        print(f"Verification report: {incomplete_file}")
+        print(f"Scraping: {unit['election_name']} / {unit['type_name']} / {unit['state_name']}")
+        scraper.run_unit(unit)
 
-        return election["name"]
+        print(f"Files reused from previous run: {scraper.reused_files}")
+        incomplete = scraper.unit_incomplete()
+        if incomplete:
+            # fail so Airflow retries this unit; finished parts are skipped on retry
+            raise RuntimeError(f"{len(incomplete)} incomplete part(s), will retry: {incomplete[:10]}")
+
+        return key
 
     @task(trigger_rule="all_done")
-    def build_csv_reports(finished, run_dir: str, **context):
-        """Combine everything collected in this run into the CSV files."""
+    def build_csv_reports(finished, run_info: dict, **context):
+        """Merge every unit into the CSV files, then do the final run-folder rotation."""
 
-        out = Path(run_dir)
-        _setup_logging(out)
+        params = context["params"]
+        out = Path(run_info["run_dir"])
+        data_dir = out / "_data"
+        _setup_logging(out, "build_csv_reports")
 
-        # build the CSVs without contacting the site
-        scraper = Scraper.__new__(Scraper)
-        scraper.out = out
-        scraper.data_dir = out / "_data"
-        scraper.rows_file = scraper.data_dir / "state" / "rows.jsonl"
-        scraper.verify_rows = []
-        scraper.write_csvs()
+        # rows: latest row per candidate folder across all units
+        by_folder = {}
+        for rows_file in sorted((data_dir / "state" / "units").glob("*/rows.jsonl")):
+            with open(rows_file, encoding="utf-8") as fh:
+                for line in fh:
+                    if line.strip():
+                        r = json.loads(line)
+                        by_folder[r.get("folder") or id(r)] = r
+        rows = list(by_folder.values())
 
-        unavailable = scraper.data_dir / "unavailable_on_site.txt"
-        failed = scraper.data_dir / "failed_downloads.txt"
+        if rows:
+            fields = []
+            for r in rows:
+                for k in r:
+                    if k not in fields:
+                        fields.append(k)
+            write_csv(data_dir / "candidates_all.csv", rows, fields)
+            by_e: dict[str, list] = {}
+            for r in rows:
+                by_e.setdefault(r.get("election", "_"), []).append(r)
+            for e, rs in by_e.items():
+                write_csv(out / safe_name(e) / "candidates.csv", rs, fields)
+
+        # verification: latest result per constituency across all units / retries
+        latest, vfields = {}, None
+        for vf in sorted((data_dir / "state" / "units").glob("*/verification.csv")):
+            with open(vf, encoding="utf-8-sig") as fh:
+                rd = csv.DictReader(fh)
+                vfields = vfields or rd.fieldnames
+                for r in rd:
+                    latest[(r["election"], r["election_type"], r["state"], r["phase"], r["constituency"])] = r
+        not_ok = [r for r in latest.values() if r["ok"] != "True"]
+        if latest:
+            write_csv(data_dir / "verification_report.csv", list(latest.values()), vfields)
+
+        base = out.parent
+        rotate_run_folders(base, max(1, int(params["runs_to_keep"])), protect={out})
+
+        unavailable = data_dir / "unavailable_on_site.txt"
+        failed = data_dir / "failed_downloads.txt"
 
         print("")
         print("=" * 70)
         print("ECI AFFIDAVIT SCRAPE COMPLETE")
         print("=" * 70)
         print(f"Output dir          : {out}")
-        print(f"All candidates CSV  : {scraper.data_dir / 'candidates_all.csv'}")
-        print(f"Verification report : {scraper.data_dir / 'verification_report.csv'}")
+        print(f"Candidates          : {len(rows)}")
+        print(f"All candidates CSV  : {data_dir / 'candidates_all.csv'}")
+        print(f"Verification report : {data_dir / 'verification_report.csv'}")
+        print(f"Incomplete parts    : {len(not_ok)}")
         if unavailable.exists():
             print(f"Missing on ECI site : {sum(1 for _ in open(unavailable, encoding='utf-8'))} file(s)")
         if failed.exists():
-            print(f"Failed downloads    : see {failed} (re-run the DAG to retry)")
+            print(f"Failed downloads    : see {failed}")
+        print(f"Run folders kept    : {[p.name for p in list_run_folders(base)]}")
         print("=" * 70)
 
         return {
             "output_directory": str(out),
-            "candidates_csv": str(scraper.data_dir / "candidates_all.csv"),
-            "verification_report": str(scraper.data_dir / "verification_report.csv"),
+            "candidates": len(rows),
+            "incomplete_parts": len(not_ok),
+            "candidates_csv": str(data_dir / "candidates_all.csv"),
+            "verification_report": str(data_dir / "verification_report.csv"),
         }
 
-    run_dir = prepare_run_folder()
-    elections = discover_elections(run_dir)
-    finished = scrape_election.partial(run_dir=run_dir).expand(election=elections)
-    build_csv_reports(finished, run_dir)
+    run_info = prepare_run_folder()
+    units = discover_units(run_info)
+    finished = scrape_unit.partial(run_info=run_info).expand(unit=units)
+    build_csv_reports(finished, run_info)
