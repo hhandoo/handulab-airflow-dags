@@ -951,11 +951,11 @@ with DAG(
         ),
 
         "max_indicators": Param(
-            default=None,
-            type=["null", "integer"],
-            minimum=1,
+            default=0,
+            type="integer",
+            minimum=0,
             title="Max Indicators",
-            description="Download at most this many indicators (handy for a test run). Leave empty for all.",
+            description="Download at most this many indicators (handy for a test run). 0 = all indicators.",
         ),
 
         "odata_filter": Param(
