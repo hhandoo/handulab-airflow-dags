@@ -390,6 +390,17 @@ class GaveUp(RuntimeError):
     pass
 
 
+class SiteReturnedHtml(ValueError):
+    """ECI answered a file download with an HTML page."""
+    def __init__(self, page: bytes):
+        super().__init__(f"ECI returned an HTML page instead of the file ({page[:40]!r})")
+        self.page = page
+
+
+# bytes some ECI files carry before the real '%PDF' header
+_LEADING_JUNK = b" \t\r\n\x00\xef\xbb\xbf"
+
+
 # --------------------------------------------------------------------------- #
 # scraper
 # --------------------------------------------------------------------------- #
@@ -626,31 +637,50 @@ class Scraper:
             return target
         part = target.with_suffix(target.suffix + ".part")
         err = None
+        html_answers = 0
         for attempt in range(3):
             try:
                 with self._request("GET", url, stream=True, timeout=TIMEOUT_FILE) as r:
                     if r.status_code in (404, 410):
                         # missing on ECI's own server (the site's Download button fails too)
-                        log.warning("Not available on the ECI site (%s): %s", r.status_code, target)
-                        with self._lock, open(self.data_dir / "unavailable_on_site.txt", "a", encoding="utf-8") as fh:
-                            fh.write(f"{target}\t{url}\t{r.status_code}\n")
+                        self._record_unavailable(target, url, str(r.status_code))
                         return None
                     r.raise_for_status()
                     expected_len = int(r.headers.get("Content-Length") or 0)
-                    written = 0
+                    received = 0
+                    head, started = b"", False
                     with open(part, "wb") as fh:
-                        first = True
                         for chunk in r.iter_content(1 << 16):
-                            if first and expect and not chunk.startswith(expect):
-                                raise ValueError(f"not a {expect!r} file (got {chunk[:20]!r})")
-                            first = False
-                            fh.write(chunk)
-                            written += len(chunk)
+                            received += len(chunk)
                             self.last_progress = time.time()
-                    if expected_len and written < expected_len:
-                        raise IOError(f"incomplete: {written}/{expected_len} bytes")
+                            if not started:
+                                head += chunk
+                                if expect and len(head.lstrip(_LEADING_JUNK)) < len(expect) and len(head) < 4096:
+                                    continue  # need a few more bytes to judge the file
+                                chunk = self._check_head(head, expect)
+                                started = True
+                            fh.write(chunk)
+                        if not started:                      # very short body
+                            if not head:
+                                raise IOError("empty response")
+                            fh.write(self._check_head(head, expect))
+                    if expected_len and received < expected_len:
+                        raise IOError(f"incomplete: {received}/{expected_len} bytes")
                 os.replace(part, target)
                 return target
+            except SiteReturnedHtml as e:
+                # ECI sent an HTML page instead of the file. Happens for affidavits that
+                # are missing on ECI's server; ask once more in case it was a hiccup.
+                err = e
+                html_answers += 1
+                if html_answers >= 2:
+                    try:
+                        part.unlink(missing_ok=True)
+                        target.with_suffix(".site_error.html").write_bytes(e.page)
+                    except OSError:
+                        pass
+                    self._record_unavailable(target, url, "html_page_instead_of_pdf")
+                    return None
             except GaveUp as e:
                 err = e
                 break
@@ -670,6 +700,25 @@ class Scraper:
         with self._lock, open(self.data_dir / "failed_downloads.txt", "a", encoding="utf-8") as fh:
             fh.write(f"{target}\t{url}\t{err}\n")
         return None
+
+    @staticmethod
+    def _check_head(head: bytes, expect: bytes | None) -> bytes:
+        """Validate the first bytes of a download and return what to write.
+        Some ECI PDFs start with blank lines before '%PDF' - those are kept
+        (the blank lines are dropped). An HTML page is reported separately."""
+        if not expect:
+            return head
+        body = head.lstrip(_LEADING_JUNK)
+        if body.startswith(expect):
+            return body
+        if body[:1] == b"<" or body[:15].lower().startswith((b"<!doctype", b"<html", b"<style")):
+            raise SiteReturnedHtml(body)
+        raise ValueError(f"not a {expect!r} file (got {body[:20]!r})")
+
+    def _record_unavailable(self, target: Path, url: str, reason: str):
+        log.warning("Not available on the ECI site (%s): %s", reason, target)
+        with self._lock, open(self.data_dir / "unavailable_on_site.txt", "a", encoding="utf-8") as fh:
+            fh.write(f"{target}\t{url}\t{reason}\n")
 
     def _mark_failed(self):
         with self._lock:
