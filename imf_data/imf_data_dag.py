@@ -175,6 +175,10 @@ class HttpError(RuntimeError):
         self.status = status
 
 
+class Forbidden(RuntimeError):
+    """The IMF's firewall keeps refusing one request (HTTP 403)."""
+
+
 class Aborted(RuntimeError):
     """Another part of the same dataset failed; this one stops early."""
 
@@ -637,7 +641,7 @@ def fetch_with_retries(api, path, part, fmt, dims, can_split, stop, max_wait):
                 raise
             forbidden = forbidden + 1 if isinstance(exc, HttpError) and exc.status == 403 else 0
             if forbidden >= MAX_FORBIDDEN:  # a firewall refusal does not go away by waiting or splitting
-                raise RuntimeError(f"the IMF refused this request {forbidden} times (HTTP 403): {path}") from exc
+                raise Forbidden(f"the IMF refused this request {forbidden} times (HTTP 403): {path}") from exc
             if can_split and attempt >= SPLIT_AFTER and not forbidden:
                 log.warning("    request failed %d times (%.150s)", attempt, exc)
                 return None
@@ -793,8 +797,21 @@ def dump_dataset(api: ImfApi, unit: dict, run_dir: Path, fmt: str, threads: int,
         log.info("    %s series reported, fetching in %d requests, %d at a time", f"{expected:,}", len(keys),
                  max(1, threads))
 
-    pieces = [(p, s) for p, s in download_pieces(api, unit, parts_dir, fmt, keys, codes, threads, max_wait)
-              if s.get("has_file")]
+    try:
+        done = download_pieces(api, unit, parts_dir, fmt, keys, codes, threads, max_wait)
+    except Forbidden as exc:
+        if keys == ["*"]:
+            raise
+        # Some datasets (e.g. PSBS, FSIC) are refused by the IMF's firewall for ANY request that names
+        # a country, while the whole dataset in one request is served: fetch it that way instead.
+        log.warning("    the IMF refuses per-country requests for this dataset (%s) - fetching the whole "
+                    "dataset in one request instead", exc)
+        keys = ["*"]
+        shutil.rmtree(parts_dir, ignore_errors=True)
+        parts_dir.mkdir(parents=True, exist_ok=True)
+        write_json(plan_file, dict(plan, keys=keys))
+        done = download_pieces(api, unit, parts_dir, fmt, keys, {}, 1, max_wait)  # {}: never split again
+    pieces = [(p, s) for p, s in done if s.get("has_file")]
     if not pieces:  # every request came back empty
         shutil.rmtree(parts_dir, ignore_errors=True)
         return dict(entry, check="no data", status="no data")
