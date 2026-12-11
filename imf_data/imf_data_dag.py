@@ -568,14 +568,14 @@ def read_json(path: Path):
 # --------------------------------------------------------------------------- #
 # downloading one dataset
 # --------------------------------------------------------------------------- #
-EMPTY_PIECE = {"rows": 0, "series": 0, "duplicates": 0, "has_file": False, "columns": None}
+EMPTY_PIECE = {"rows": 0, "series": 0, "duplicates": 0, "has_file": False, "columns": None, "attributes": []}
 
 
 def fetch_piece(api: ImfApi, path: str, part: Path, fmt: str, dims: list, stop: threading.Event) -> dict:
     """Stream one data request into `part`. The part file only appears once the request completed.
     Returns row, series and duplicate counts and the request's columns."""
     tmp = part.with_name(part.name + ".tmp")
-    rows, obs_hashes, series_hashes, writer, columns = 0, [], [], None, None
+    rows, obs_hashes, series_hashes, writer, columns, attributes = 0, [], [], None, None, []
     response = api.get(path, ACCEPT_CSV, stream=True)
     try:
         if response.status_code in (204, 404):
@@ -598,6 +598,15 @@ def fetch_piece(api: ImfApi, path: str, part: Path, fmt: str, dims: list, stop: 
                             return dict(EMPTY_PIECE)
                         raise DataIntegrityError(f"unexpected CSV header {columns[:6]}")
                 chunk = chunk[chunk.iloc[:, SDMX_COLUMNS:].notna().any(axis=1)]  # the API's blank "no data" row
+                if dims and all(d in chunk.columns for d in dims):
+                    # Attribute-only rows (indicator notes with no country, period or value) are not
+                    # observations; every request repeats them, so they are kept aside and written once.
+                    full = chunk[dims].notna().all(axis=1)
+                    if not full.all():
+                        extra = chunk[~full].astype(object)
+                        attributes += [{k: v for k, v in row.items() if isinstance(v, str)}
+                                       for row in extra.to_dict("records")]
+                        chunk = chunk[full]
                 if chunk.empty:
                     continue
                 if writer is None:
@@ -609,7 +618,7 @@ def fetch_piece(api: ImfApi, path: str, part: Path, fmt: str, dims: list, stop: 
                     series_hashes.append(pd.util.hash_pandas_object(chunk[dims], index=False).to_numpy())
                     obs_hashes.append(pd.util.hash_pandas_object(chunk[dims + time_cols], index=False).to_numpy())
         if writer is None:
-            return dict(EMPTY_PIECE)
+            return dict(EMPTY_PIECE, columns=columns if attributes else None, attributes=attributes)
         writer.close()
         writer = None
         os.replace(tmp, part)
@@ -622,7 +631,7 @@ def fetch_piece(api: ImfApi, path: str, part: Path, fmt: str, dims: list, stop: 
     obs = np.concatenate(obs_hashes) if obs_hashes else np.empty(0, dtype=np.uint64)
     series = np.unique(np.concatenate(series_hashes)).size if series_hashes else 0
     return {"rows": rows, "series": int(series), "duplicates": int(obs.size - np.unique(obs).size),
-            "has_file": True, "columns": columns}
+            "has_file": True, "columns": columns, "attributes": attributes}
 
 
 def fetch_with_retries(api, path, part, fmt, dims, can_split, stop, max_wait):
@@ -715,14 +724,27 @@ def download_pieces(api, unit, parts_dir, fmt, keys, codes, threads, max_wait):
     return [item for key in keys for item in in_order(key)]
 
 
-def merge_parts(pieces, target: Path, fmt: str):
-    """Combine the part files (in plan order) into one file with every column any part has.
-    Returns (columns, OBS_VALUE type)."""
+def unique_attributes(stats_list) -> list:
+    """The attribute-only rows of all requests, each exactly once, in first-seen order."""
+    seen, out = set(), []
+    for stats in stats_list:
+        for row in stats.get("attributes") or []:
+            key = json.dumps(row, sort_keys=True)
+            if key not in seen:
+                seen.add(key)
+                out.append(row)
+    return out
+
+
+def merge_parts(pieces, target: Path, fmt: str, attributes=(), extra_columns=()):
+    """Combine the part files (in plan order) into one file with every column any part has, then
+    the attribute-only rows once. Returns (columns, OBS_VALUE type)."""
     columns = []
-    for _, stats in pieces:
-        for c in stats["columns"]:
-            if c not in columns:
-                columns.append(c)
+    for c in [c for _, stats in pieces for c in stats["columns"]] + list(extra_columns):
+        if c not in columns:
+            columns.append(c)
+    attr_frame = (pd.DataFrame(list(attributes), dtype=object).reindex(columns=columns).astype(object)
+                  .where(lambda f: f.notna(), None)) if attributes else None
     if fmt == "csv":
         with open(target, "wb") as out:
             header = io.StringIO()
@@ -740,6 +762,10 @@ def merge_parts(pieces, target: Path, fmt: str):
                             chunk.reindex(columns=columns).to_csv(text, index=False, header=False, lineterminator="\n")
                     text.detach()
                 HEARTBEAT.beat()
+            if attr_frame is not None:
+                text = io.TextIOWrapper(out, encoding="utf-8", newline="", write_through=True)
+                attr_frame.to_csv(text, index=False, header=False, lineterminator="\n")
+                text.detach()
         return columns, "text"
     numeric = "OBS_VALUE" in columns and all(values_are_numeric(p) for p, s in pieces if "OBS_VALUE" in s["columns"])
     value_type = pa.float64() if numeric else pa.string()
@@ -759,6 +785,8 @@ def merge_parts(pieces, target: Path, fmt: str):
                             arrays.append(pa.chunked_array([pa.nulls(table.num_rows, kind)], type=kind))
                     sink.write_table(pa.Table.from_arrays(arrays, schema=sink.schema))
                     HEARTBEAT.beat()
+        if attr_frame is not None:
+            sink.write_frame(attr_frame)
     except BaseException:
         sink.abort()
         raise
@@ -812,12 +840,14 @@ def dump_dataset(api: ImfApi, unit: dict, run_dir: Path, fmt: str, threads: int,
         write_json(plan_file, dict(plan, keys=keys))
         done = download_pieces(api, unit, parts_dir, fmt, keys, {}, 1, max_wait)  # {}: never split again
     pieces = [(p, s) for p, s in done if s.get("has_file")]
+    attributes = unique_attributes(s for _, s in done)
+    extra_columns = [c for _, s in done if s.get("attributes") for c in s.get("columns") or []]
     if not pieces:  # every request came back empty
         shutil.rmtree(parts_dir, ignore_errors=True)
         return dict(entry, check="no data", status="no data")
     tmp = final.with_name(final.name + ".tmp")
     try:
-        columns, obs_type = merge_parts(pieces, tmp, fmt)
+        columns, obs_type = merge_parts(pieces, tmp, fmt, attributes, extra_columns)
         os.replace(tmp, final)
     finally:
         if tmp.exists():
@@ -826,12 +856,13 @@ def dump_dataset(api: ImfApi, unit: dict, run_dir: Path, fmt: str, threads: int,
     received = sum(s["series"] for _, s in pieces)  # requests never share a series (disjoint keys)
     duplicates = sum(s["duplicates"] for _, s in pieces)
     verifiable = bool(unit["dims"]) and all(d in columns for d in unit["dims"])
-    rows = sum(s["rows"] for _, s in pieces)
-    if rows == EXCEL_ROW_LIMIT:  # every row the IMF serves arrived, but its own copy may have been cut
+    rows = sum(s["rows"] for _, s in pieces) + len(attributes)
+    if EXCEL_ROW_LIMIT in (rows, rows - len(attributes)):  # every row the IMF serves arrived, but its own copy may have been cut
         entry["note"] = ("exactly 1,048,575 rows, the row limit of an Excel sheet: the IMF's own copy of "
                          "this dataset may be truncated")
         log.warning("    note: %s", entry["note"])
-    return dict(entry, file=final.name, rows=rows, columns=len(columns), series_received=received,
+    return dict(entry, file=final.name, rows=rows, attribute_rows=len(attributes), columns=len(columns),
+                series_received=received,
                 duplicates=duplicates, check=integrity_check(expected, received, duplicates, verifiable),
                 obs_value_type=obs_type, bytes=final.stat().st_size, sha256=sha256_of(final), status="downloaded")
 
