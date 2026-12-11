@@ -1027,8 +1027,19 @@ def unit_of(dataset: dict) -> dict:
 # --------------------------------------------------------------------------- #
 # task logic (plain functions; the Airflow tasks below only call these)
 # --------------------------------------------------------------------------- #
-def task_prepare(params) -> dict:
-    """Create this run's folder, remember the previous run (for reuse) and rotate old runs."""
+def run_started(dag_run) -> datetime:
+    """When this DAG run started (Airflow 3: run_after; Airflow 2: logical date), so that every
+    attempt of prepare_run_folder in the same DAG run uses the same folder."""
+    for attr in ("run_after", "logical_date", "execution_date", "start_date"):
+        value = getattr(dag_run, attr, None) if dag_run is not None else None
+        if isinstance(value, datetime):
+            return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc)
+
+
+def task_prepare(params, dag_run=None) -> dict:
+    """Create this run's folder (one per DAG run, reused if the task runs again), remember the
+    previous run (for reuse) and rotate old runs."""
     if params["file_format"] == "parquet":
         load_libraries(True)  # fail now, not after an hour, if pyarrow is missing
     base = Path(params["target_directory"]).expanduser()
@@ -1037,15 +1048,13 @@ def task_prepare(params) -> dict:
         raise ValueError(f"Refusing to use '{base}' as the target directory.")
     base.mkdir(parents=True, exist_ok=True)
 
-    existing = list_run_folders(base)
+    started = run_started(dag_run)
+    run_dir = base / f"{RUN_PREFIX}_{started.strftime('%Y%m%d_%H%M%S')}_{int(started.timestamp())}"
+    existing = [p for p in list_run_folders(base) if p.name != run_dir.name]
     previous_run = existing[-1] if existing else None
-    now = datetime.now()
-    unix_ts = int(now.timestamp())
-    run_dir = base / f"{RUN_PREFIX}_{now.strftime('%Y%m%d_%H%M%S')}_{unix_ts}"
-    while run_dir.exists():
-        unix_ts += 1
-        run_dir = base / f"{RUN_PREFIX}_{now.strftime('%Y%m%d_%H%M%S')}_{unix_ts}"
-    run_dir.mkdir()
+    if run_dir.exists():
+        print("This DAG run already has its folder (the task ran again); continuing in it.")
+    run_dir.mkdir(exist_ok=True)
     print(f"Run folder      : {run_dir}")
     print(f"Previous run    : {previous_run or '-'}")
     # the previous run is protected until this run finishes (its files are reused);
@@ -1088,6 +1097,11 @@ def task_discover(params, run_info) -> list[dict]:
     units, reused = [], 0
     for unit, found in zip(selected, probes):
         unit["size"], unit["etag"] = found["size"], found["etag"]
+        mine = read_json(state_file(run_dir, unit["id"]))
+        if (mine and mine.get("format") == fmt and mine.get("check") == "OK" and mine.get("file")
+                and (run_dir / mine["file"]).is_file() and mine.get("etag") in (None, found["etag"])):
+            reused += mine.get("status") == "reused"
+            continue  # already finished in this DAG run
         prev = read_json(state_file(previous, unit["id"])) if previous else None
         same_file = (prev and prev.get("format") == fmt and prev.get("check") == "OK" and prev.get("file")
                      and ((prev.get("source") == "bulk file" and found["status"] == 200 and found["etag"]
@@ -1308,9 +1322,12 @@ def task_verify(params, run_info) -> dict:
 # DAG
 # ============================================================
 
-from airflow import DAG  # noqa: E402
-from airflow.decorators import task  # noqa: E402
-from airflow.models.param import Param  # noqa: E402
+try:  # Airflow 3
+    from airflow.sdk import DAG, Param, task  # noqa: E402
+except ImportError:  # Airflow 2
+    from airflow import DAG  # noqa: E402
+    from airflow.decorators import task  # noqa: E402
+    from airflow.models.param import Param  # noqa: E402
 
 
 with DAG(
@@ -1448,7 +1465,7 @@ with DAG(
     @task
     def prepare_run_folder(**context):
         """Create this run's folder and rotate old run folders."""
-        return task_prepare(context["params"])
+        return task_prepare(context["params"], context.get("dag_run"))
 
     @task
     def discover_datasets(run_info: dict, **context):

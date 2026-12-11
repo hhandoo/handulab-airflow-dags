@@ -137,6 +137,10 @@ CHUNK_ROWS = 100_000              # rows parsed at a time; bounds memory use
 ROW_GROUP_ROWS = 500_000          # rows per Parquet row group
 SPLIT_AFTER = 2                   # failed attempts after which a request is split in two
 TRANSIENT_STATUS = {403, 408, 425, 429, 500, 502, 503, 504}  # 403: the IMF's firewall blocks for a while
+MAX_FORBIDDEN = 3                 # a request refused (HTTP 403) this many times in a row fails the dataset
+# Big datasets are split into requests by country only. The IMF's firewall refuses (HTTP 403)
+# requests that name some codes of other dimensions - e.g. indicator '6M2' of PSBS - however small.
+SPLIT_DIMS = ("COUNTRY", "REF_AREA", "JURISDICTION", "ECONOMY", "AREA")
 GOOD_CHECKS = ("OK", "unverified", "no data")
 RUN_PREFIX = "imf_data_run"
 
@@ -417,7 +421,7 @@ def plan_requests(api: ImfApi, unit: dict):
     freqs = codes.get("FREQUENCY") or codes.get("FREQ") or ["M"]
     estimate = expected * max(1, years) * max(PERIODS_PER_YEAR.get(f[:1], 12) for f in freqs)
     pieces = math.ceil(estimate / MAX_OBS_PER_REQUEST)
-    split = max(dims, key=lambda d: len(codes.get(d) or []), default=None)
+    split = next((d for d in dims if d in SPLIT_DIMS and len(codes.get(d) or []) >= 2), None)
     if pieces <= 1 or split is None or len(codes.get(split) or []) < 2:
         return ["*"], expected, codes
     values = codes[split]
@@ -431,12 +435,14 @@ def plan_requests(api: ImfApi, unit: dict):
 
 
 def split_key(key: str, dims: list, codes: dict):
-    """Two disjoint keys that together cover `key` (halving its dimension with the most codes), or None."""
+    """Two disjoint keys that together cover `key` (halving its country codes), or None."""
     parts = key.split(".") if key != "*" else ["*"] * len(dims)
     if len(parts) != len(dims):
         return None
     best = None
     for i, (dim, part) in enumerate(zip(dims, parts)):
+        if dim not in SPLIT_DIMS:
+            continue
         values = part.split("+") if part != "*" else list(codes.get(dim) or [])
         if len(values) >= 2 and (best is None or len(values) > len(best[1])):
             best = (i, values)
@@ -581,6 +587,11 @@ def fetch_piece(api: ImfApi, path: str, part: Path, fmt: str, dims: list, stop: 
                 if columns is None:
                     columns = [str(c) for c in chunk.columns]
                     if not columns[0].startswith("STRUCTURE"):
+                        # some datasets answer "no data" with only the blank row and no header line
+                        blank = (all(c.startswith("Unnamed") for c in columns[SDMX_COLUMNS:])
+                                 and not chunk.iloc[:, SDMX_COLUMNS:].notna().any(axis=None))
+                        if columns[0] in ("dataflow", "datastructure") and blank:
+                            return dict(EMPTY_PIECE)
                         raise DataIntegrityError(f"unexpected CSV header {columns[:6]}")
                 chunk = chunk[chunk.iloc[:, SDMX_COLUMNS:].notna().any(axis=1)]  # the API's blank "no data" row
                 if chunk.empty:
@@ -614,7 +625,7 @@ def fetch_with_retries(api, path, part, fmt, dims, can_split, stop, max_wait):
     """fetch_piece, retried with growing pauses. Returns None when the request should be split
     instead (it failed SPLIT_AFTER times and can be split); raises after `max_wait` seconds of
     failed attempts otherwise."""
-    waited = attempt = 0
+    waited = attempt = forbidden = 0
     while True:
         attempt += 1
         try:
@@ -624,7 +635,10 @@ def fetch_with_retries(api, path, part, fmt, dims, can_split, stop, max_wait):
                 raise Aborted("stopped because another part of the dataset failed") from exc
             if not is_transient(exc):
                 raise
-            if can_split and attempt >= SPLIT_AFTER:
+            forbidden = forbidden + 1 if isinstance(exc, HttpError) and exc.status == 403 else 0
+            if forbidden >= MAX_FORBIDDEN:  # a firewall refusal does not go away by waiting or splitting
+                raise RuntimeError(f"the IMF refused this request {forbidden} times (HTTP 403): {path}") from exc
+            if can_split and attempt >= SPLIT_AFTER and not forbidden:
                 log.warning("    request failed %d times (%.150s)", attempt, exc)
                 return None
             wait_s = min(300, 15 * 2 ** (attempt - 1))
@@ -899,8 +913,19 @@ def count_csv_rows(path: Path) -> int:
 # --------------------------------------------------------------------------- #
 # task logic (plain functions; the Airflow tasks below only call these)
 # --------------------------------------------------------------------------- #
-def task_prepare(params) -> dict:
-    """Create this run's folder, remember the previous run (for reuse) and rotate old runs."""
+def run_started(dag_run) -> datetime:
+    """When this DAG run started (Airflow 3: run_after; Airflow 2: logical date), so that every
+    attempt of prepare_run_folder in the same DAG run uses the same folder."""
+    for attr in ("run_after", "logical_date", "execution_date", "start_date"):
+        value = getattr(dag_run, attr, None) if dag_run is not None else None
+        if isinstance(value, datetime):
+            return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc)
+
+
+def task_prepare(params, dag_run=None) -> dict:
+    """Create this run's folder (one per DAG run, reused if the task runs again), remember the
+    previous run (for reuse) and rotate old runs."""
     if params["file_format"] == "parquet":
         load_libraries(True)  # fail now, not after an hour, if pyarrow is missing
     base = Path(params["target_directory"]).expanduser()
@@ -909,15 +934,13 @@ def task_prepare(params) -> dict:
         raise ValueError(f"Refusing to use '{base}' as the target directory.")
     base.mkdir(parents=True, exist_ok=True)
 
-    existing = list_run_folders(base)
+    started = run_started(dag_run)
+    run_dir = base / f"{RUN_PREFIX}_{started.strftime('%Y%m%d_%H%M%S')}_{int(started.timestamp())}"
+    existing = [p for p in list_run_folders(base) if p.name != run_dir.name]
     previous_run = existing[-1] if existing else None
-    now = datetime.now()
-    unix_ts = int(now.timestamp())
-    run_dir = base / f"{RUN_PREFIX}_{now.strftime('%Y%m%d_%H%M%S')}_{unix_ts}"
-    while run_dir.exists():
-        unix_ts += 1
-        run_dir = base / f"{RUN_PREFIX}_{now.strftime('%Y%m%d_%H%M%S')}_{unix_ts}"
-    run_dir.mkdir()
+    if run_dir.exists():
+        print("This DAG run already has its folder (the task ran again); continuing in it.")
+    run_dir.mkdir(exist_ok=True)
     print(f"Run folder      : {run_dir}")
     print(f"Previous run    : {previous_run or '-'}")
     # the previous run is protected until this run finishes (its files are reused);
@@ -969,6 +992,11 @@ def task_discover(params, run_info) -> list[dict]:
                 "agency": flow["agencyID"], "id": flow["id"], "version": flow["version"],
                 "name": text(flow, "name"), "last_updated": last_updated(flow),
                 "dims": dims_by_dsd.get((match.group(1), match.group(2)), []) if match else []}
+        mine = read_json(state_file(run_dir, unit["key"]))
+        if (mine and mine.get("format") == fmt and mine.get("check") in GOOD_CHECKS
+                and (not mine.get("file") or (run_dir / mine["file"]).is_file())):
+            reused += mine.get("status") == "reused"
+            continue  # already finished in this DAG run
         prev = read_json(state_file(previous, unit["key"])) if previous else None
         if (prev and prev.get("format") == fmt and prev.get("version") == unit["version"]
                 and prev.get("last_updated") == unit["last_updated"] and prev.get("check") in GOOD_CHECKS):
@@ -1131,9 +1159,12 @@ def task_verify(params, run_info) -> dict:
 # DAG
 # ============================================================
 
-from airflow import DAG  # noqa: E402
-from airflow.decorators import task  # noqa: E402
-from airflow.models.param import Param  # noqa: E402
+try:  # Airflow 3
+    from airflow.sdk import DAG, Param, task  # noqa: E402
+except ImportError:  # Airflow 2
+    from airflow import DAG  # noqa: E402
+    from airflow.decorators import task  # noqa: E402
+    from airflow.models.param import Param  # noqa: E402
 
 
 with DAG(
@@ -1264,7 +1295,7 @@ with DAG(
     @task
     def prepare_run_folder(**context):
         """Create this run's folder and rotate old run folders."""
-        return task_prepare(context["params"])
+        return task_prepare(context["params"], context.get("dag_run"))
 
     @task
     def discover_datasets(run_info: dict, **context):
