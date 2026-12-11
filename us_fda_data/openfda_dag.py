@@ -333,6 +333,23 @@ def is_transient(exc: BaseException) -> bool:
                             TimeoutError, EOFError))
 
 
+def reason(exc: BaseException) -> str:
+    """The underlying cause of a network error (e.g. 'NameResolutionError: ...' or 'ConnectTimeoutError'),
+    instead of requests' long 'Max retries exceeded with url: ...' wrapper."""
+    cause = exc
+    for _ in range(6):
+        inner = getattr(cause, "reason", None)
+        if inner is None and cause.args and isinstance(cause.args[0], BaseException):
+            inner = cause.args[0]
+        if inner is None or inner is cause:
+            break
+        cause = inner
+    text = cause.args[-1] if len(cause.args) > 1 and isinstance(cause.args[-1], str) else str(cause)
+    if cause is not exc and ">: " in text:  # urllib3 prefixes the connection object: drop it
+        text = text.split(">: ", 1)[1]
+    return f"{type(cause).__name__}: {text}"[:220]
+
+
 def retrying(what: str, fn, attempts: int = 6):
     """fn() with growing pauses after transient errors."""
     for attempt in range(1, attempts + 1):
@@ -611,9 +628,9 @@ def download_file(http: Http, url: str, dest: Path, max_wait: float) -> dict:
                 failures += 1
                 wait_s = min(60, 2 ** failures)
                 if waited + wait_s > max_wait:
-                    raise DownloadError(f"no data for {int(waited // 60)} minutes of retrying ({exc})") from exc
-                log.warning("    %s: connection problem at byte %s (%.120s) - retrying in %ds",
-                            url.rsplit("/", 1)[-1], f"{pos:,}", exc, wait_s)
+                    raise DownloadError(f"no data for {int(waited // 60)} minutes of retrying ({reason(exc)})") from exc
+                log.warning("    %s: connection problem at byte %s (%s) - retrying in %ds",
+                            url.rsplit("/", 1)[-1], f"{pos:,}", reason(exc), wait_s)
                 pause(wait_s)
                 waited += wait_s
     if size is not None and pos != size:
