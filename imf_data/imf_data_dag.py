@@ -981,10 +981,49 @@ def task_discover(params, run_info) -> list[dict]:
     meta_dir = run_dir / "metadata"
     write_json(meta_dir / "dataflows.json", flows)
     write_json(meta_dir / "datastructures.json", structures)
-    dims_by_dsd = {}
-    for dsd in structures:
+    def dims_of(dsd):
         dims = ((dsd.get("dataStructureComponents") or {}).get("dimensionList") or {}).get("dimensions") or []
-        dims_by_dsd[(dsd["agencyID"], dsd["id"])] = [d["id"] for d in sorted(dims, key=lambda d: d.get("position", 0))]
+        return [d["id"] for d in sorted(dims, key=lambda d: d.get("position", 0))]
+
+    # The catalogue lists only the NEWEST version of each structure, but a dataset can use an older one
+    # with other dimensions (PSBS uses DSD_PSBS 2.0.0 with 5 dimensions; the catalogue has 3.0.0 with 6).
+    # Request keys must have exactly the dataset's own dimensions - the IMF answers a wrong key with 403.
+    dims_by_dsd = {(d["agencyID"], d["id"], d["version"]): dims_of(d) for d in structures}
+    newest = {(d["agencyID"], d["id"]): d["version"] for d in structures}
+
+    def covers(wanted: str, version: str) -> bool:
+        """Does a structure reference like '5.0+.0' (any 5.x with x >= 0) or '2.0.0' (exactly) match `version`?"""
+        if "+" not in wanted:
+            return wanted == version
+        w, v = wanted.split("."), version.split(".")
+        try:
+            return len(w) >= 2 and len(v) >= 2 and w[0] == v[0] and int(v[1]) >= int(w[1].rstrip("+"))
+        except ValueError:
+            return False
+
+    def dims_for(flow) -> list:
+        match = re.search(r"=([^:]+):([^(]+)\(([^)]+)\)", flow.get("structure") or "")
+        if not match:
+            return []
+        agency, dsd_id, wanted = match.groups()
+        have = newest.get((agency, dsd_id))
+        if have and covers(wanted, have):
+            return dims_by_dsd[(agency, dsd_id, have)]
+        if match.groups() in dims_by_dsd:
+            return dims_by_dsd[match.groups()]
+        try:  # another version than the catalogue's: ask for the exact structure this dataset uses
+            ref = api.get_json(f"structure/dataflow/{flow['agencyID']}/{flow['id']}/{flow['version']}"
+                               f"?references=datastructure")
+            found = [d for d in ref.get("dataStructures") or [] if d.get("id") == match.group(2)]
+            if found:
+                dims = dims_of(found[0])
+                dims_by_dsd[match.groups()] = dims
+                log.info("%s:%s uses %s %s: dimensions %s", flow["agencyID"], flow["id"], found[0]["id"],
+                         found[0].get("version"), ".".join(dims))
+                return dims
+        except Exception as exc:
+            log.warning("structure of %s:%s not available (%.150s)", flow["agencyID"], flow["id"], exc)
+        return []  # unknown layout: the dataset is fetched in one request ('*')
 
     only, exclude = patterns(params["datasets"]), patterns(params["exclude_datasets"])
 
@@ -1004,11 +1043,10 @@ def task_discover(params, run_info) -> list[dict]:
     previous = Path(run_info["previous_run"]) if run_info.get("previous_run") else None
     units, reused = [], 0
     for flow in selected:
-        match = re.search(r"=([^:]+):([^(]+)\(", flow.get("structure") or "")
         unit = {"key": f"{flow['agencyID']}_{flow['id']}", "ref": f"{flow['agencyID']}:{flow['id']}",
                 "agency": flow["agencyID"], "id": flow["id"], "version": flow["version"],
                 "name": text(flow, "name"), "last_updated": last_updated(flow),
-                "dims": dims_by_dsd.get((match.group(1), match.group(2)), []) if match else []}
+                "dims": dims_for(flow)}
         mine = read_json(state_file(run_dir, unit["key"]))
         if (mine and mine.get("format") == fmt and mine.get("check") in GOOD_CHECKS
                 and (not mine.get("file") or (run_dir / mine["file"]).is_file())):
