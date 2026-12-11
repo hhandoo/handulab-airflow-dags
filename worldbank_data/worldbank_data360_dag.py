@@ -315,7 +315,7 @@ class Http:
         s = getattr(self._tls, "session", None)
         if s is None:
             s = requests.Session()
-            retry = Retry(total=3, connect=3, read=0, status=0, backoff_factor=2,
+            retry = Retry(total=3, connect=3, read=0, status=0, backoff_factor=2, respect_retry_after_header=False,
                           allowed_methods=frozenset({"GET", "HEAD", "POST"}))
             s.mount("https://", HTTPAdapter(max_retries=retry, pool_maxsize=4))
             s.headers["User-Agent"] = USER_AGENT

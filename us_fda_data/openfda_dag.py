@@ -108,7 +108,7 @@ pd = pa = pc = pq = None
 # How many groups of files are processed at the same time, each in its own process. Converting JSON
 # is CPU work, so this is roughly how many CPU cores the DAG keeps busy. More parallel tasks do NOT
 # add load beyond "Max Requests Per Second": they all share that budget.
-PARALLEL_TASKS = 6
+PARALLEL_TASKS = 3
 
 # The selected files are split into this many groups (= mapped tasks; Airflow's limit is 1024).
 BATCHES = 64
@@ -301,7 +301,7 @@ class Http:
         s = getattr(self._tls, "session", None)
         if s is None:
             s = requests.Session()
-            retry = Retry(total=3, connect=3, read=0, status=0, backoff_factor=2,
+            retry = Retry(total=3, connect=3, read=0, status=0, backoff_factor=2, respect_retry_after_header=False,
                           allowed_methods=frozenset({"GET", "HEAD", "POST"}))
             s.mount("https://", HTTPAdapter(max_retries=retry, pool_maxsize=4))
             s.headers["User-Agent"] = USER_AGENT
@@ -1170,7 +1170,7 @@ with DAG(
         ),
 
         "max_requests_per_second": Param(
-            default=4.0,
+            default=1.0,
             type="number",
             minimum=0.1,
             maximum=20,
