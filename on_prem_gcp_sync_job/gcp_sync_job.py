@@ -3,9 +3,12 @@ import os
 import json
 import hashlib
 import logging
+import tempfile
 
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import timedelta
+
+import pendulum
 
 from airflow import DAG
 from airflow.models.param import Param
@@ -16,20 +19,16 @@ from google.oauth2 import service_account
 
 
 # ============================================================
-# CONFIGURATION PATHS
+# CONFIGURATION
 # ============================================================
+
+DAG_ID = "gcs_folder_sync"
 
 SOURCE_ROOT = Path("/DATA/Media/programs_and_routines")
 
 CONFIG_DIR = SOURCE_ROOT / "service_acct_creds"
 CONFIG_FILE = CONFIG_DIR / "gcp_config.json"
 
-# Never synchronize this directory.
-EXCLUDED_DIRECTORIES = {
-    "service_acct_creds",
-}
-
-# Explicit folder allowlist.
 ALLOWED_FOLDERS = [
     "eci_affidavit",
     "imf_data",
@@ -39,19 +38,30 @@ ALLOWED_FOLDERS = [
     "yt_crop_download",
 ]
 
+EXCLUDED_DIRECTORIES = {
+    "service_acct_creds",
+}
+
+CHUNK_SIZE = 8 * 1024 * 1024
+
 logger = logging.getLogger(__name__)
 
 
 # ============================================================
-# LOAD GCP CONFIGURATION
+# GCP CONFIGURATION
 # ============================================================
 
 def load_gcp_configuration():
+
+    logger.info("Loading GCP configuration")
 
     if not CONFIG_FILE.is_file():
         raise FileNotFoundError(
             f"GCP configuration not found: {CONFIG_FILE}"
         )
+
+    if CONFIG_FILE.is_symlink():
+        raise ValueError("GCP configuration cannot be a symlink.")
 
     with CONFIG_FILE.open("r", encoding="utf-8") as file:
         config = json.load(file)
@@ -75,29 +85,41 @@ def load_gcp_configuration():
 
     if not all(
         isinstance(value, str) and value.strip()
-        for value in [project_id, bucket_name, credentials_filename]
+        for value in [
+            project_id,
+            bucket_name,
+            credentials_filename,
+        ]
     ):
-        raise ValueError("GCP configuration contains empty values.")
+        raise ValueError(
+            "GCP configuration contains empty or invalid values."
+        )
 
-    # Prevent directory traversal.
+    # Prevent path traversal.
     if Path(credentials_filename).name != credentials_filename:
         raise ValueError("Invalid credentials filename.")
 
     if credentials_filename == CONFIG_FILE.name:
-        raise ValueError("Configuration cannot be used as credentials.")
+        raise ValueError(
+            "Configuration file cannot be used as credentials."
+        )
 
     credentials_file = CONFIG_DIR / credentials_filename
+
+    if credentials_file.is_symlink():
+        raise ValueError(
+            "Credentials file cannot be a symbolic link."
+        )
 
     if not credentials_file.is_file():
         raise FileNotFoundError(
             f"Credentials file not found: {credentials_file}"
         )
 
-    if credentials_file.is_symlink():
-        raise ValueError("Credentials file cannot be a symbolic link.")
-
-    credentials = service_account.Credentials.from_service_account_file(
-        str(credentials_file)
+    credentials = (
+        service_account.Credentials.from_service_account_file(
+            str(credentials_file)
+        )
     )
 
     client = storage.Client(
@@ -107,31 +129,85 @@ def load_gcp_configuration():
 
     bucket = client.bucket(bucket_name)
 
-    # Verify bucket access before making changes.
+    # Verify access before any destructive operation.
     bucket.reload()
 
     logger.info("GCP project: %s", project_id)
-    logger.info("GCS bucket: %s", bucket_name)
+    logger.info("GCS bucket: %s", bucket.name)
 
     return client, bucket
 
 
 # ============================================================
-# VALIDATE SELECTED FOLDERS
+# ARGUMENT VALIDATION
 # ============================================================
 
-def validate_and_build_manifest(selected_folders):
+def get_selected_folders(context):
 
-    if not isinstance(selected_folders, list) or not selected_folders:
-        raise ValueError("Select at least one folder.")
+    dag_run = context.get("dag_run")
+
+    run_config = (
+        dag_run.conf or {}
+        if dag_run
+        else {}
+    )
+
+    # Manual trigger configuration takes priority.
+    if "folders" in run_config:
+        selected_folders = run_config["folders"]
+    else:
+        selected_folders = context["params"].get(
+            "folders",
+            ["openfda"],
+        )
+
+    if not isinstance(selected_folders, list):
+        raise ValueError(
+            "'folders' must be a JSON array."
+        )
+
+    if not selected_folders:
+        raise ValueError(
+            "At least one folder must be selected."
+        )
+
+    if not all(
+        isinstance(folder, str) and folder.strip()
+        for folder in selected_folders
+    ):
+        raise ValueError(
+            "Every folder must be a non-empty string."
+        )
 
     if len(selected_folders) != len(set(selected_folders)):
-        raise ValueError("Duplicate folder selections are not allowed.")
+        raise ValueError(
+            "Duplicate folder selections are not allowed."
+        )
 
     invalid = set(selected_folders) - set(ALLOWED_FOLDERS)
 
     if invalid:
-        raise ValueError(f"Invalid folder selection: {invalid}")
+        raise ValueError(
+            f"Invalid folder selection: {sorted(invalid)}"
+        )
+
+    for folder in selected_folders:
+
+        if folder in EXCLUDED_DIRECTORIES:
+            raise ValueError(
+                f"Excluded directory: {folder}"
+            )
+
+    return selected_folders
+
+
+# ============================================================
+# SOURCE VALIDATION AND MANIFEST
+# ============================================================
+
+def validate_and_build_manifest(selected_folders):
+
+    logger.info("Validating source directories")
 
     root = SOURCE_ROOT.resolve(strict=True)
 
@@ -142,14 +218,16 @@ def validate_and_build_manifest(selected_folders):
 
     for folder in selected_folders:
 
-        if folder in EXCLUDED_DIRECTORIES:
-            raise ValueError(f"Excluded directory: {folder}")
-
         source = SOURCE_ROOT / folder
 
-        if source.is_symlink() or not source.is_dir():
+        if source.is_symlink():
             raise ValueError(
-                f"Invalid source directory: {source}"
+                f"Symlink source rejected: {source}"
+            )
+
+        if not source.is_dir():
+            raise NotADirectoryError(
+                f"Source directory not found: {source}"
             )
 
         resolved_source = source.resolve(strict=True)
@@ -178,6 +256,9 @@ def validate_and_build_manifest(selected_folders):
                         f"Symlink directory rejected: {directory_path}"
                     )
 
+            directories.sort()
+            filenames.sort()
+
             for filename in filenames:
 
                 file_path = current_path / filename
@@ -190,10 +271,16 @@ def validate_and_build_manifest(selected_folders):
                 if file_path.is_file():
                     files.append(file_path)
 
+        if not files:
+            raise ValueError(
+                f"No files found in selected folder: {folder}. "
+                "Aborting to protect existing GCS objects."
+            )
+
         manifest[folder] = files
 
         logger.info(
-            "Validated folder '%s': %d files",
+            "Validated folder: %s | Files: %d",
             folder,
             len(files),
         )
@@ -202,26 +289,39 @@ def validate_and_build_manifest(selected_folders):
 
 
 # ============================================================
-# FILE CHECKSUM
+# SHA256 CHECKSUM
 # ============================================================
 
-def calculate_sha256(file_path):
+def calculate_sha256(file_object):
 
     sha256 = hashlib.sha256()
 
-    with file_path.open("rb") as file:
+    file_object.seek(0)
 
-        for chunk in iter(lambda: file.read(8 * 1024 * 1024), b""):
-            sha256.update(chunk)
+    for chunk in iter(
+        lambda: file_object.read(CHUNK_SIZE),
+        b"",
+    ):
+        sha256.update(chunk)
 
     return sha256.hexdigest()
 
 
+def calculate_file_sha256(file_path):
+
+    with file_path.open("rb") as file:
+        return calculate_sha256(file)
+
+
 # ============================================================
-# DELETE EXISTING GCS FOLDERS
+# DELETE EXISTING GCS OBJECTS
 # ============================================================
 
 def delete_gcs_folders(bucket, selected_folders):
+
+    logger.warning(
+        "Starting deletion of selected GCS prefixes"
+    )
 
     deleted_count = 0
 
@@ -229,17 +329,15 @@ def delete_gcs_folders(bucket, selected_folders):
 
         prefix = f"{folder}/"
 
-        logger.info(
-            "Deleting GCS prefix: gs://%s/%s",
+        logger.warning(
+            "Deleting: gs://%s/%s",
             bucket.name,
             prefix,
         )
 
-        blobs = bucket.list_blobs(prefix=prefix)
-
         folder_deleted = 0
 
-        for blob in blobs:
+        for blob in bucket.list_blobs(prefix=prefix):
 
             blob.delete()
 
@@ -252,11 +350,16 @@ def delete_gcs_folders(bucket, selected_folders):
             prefix,
         )
 
+    logger.info(
+        "Total GCS objects deleted: %d",
+        deleted_count,
+    )
+
     return deleted_count
 
 
 # ============================================================
-# UPLOAD FILES TO GCS
+# UPLOAD AND REMOTE CHECKSUM VERIFICATION
 # ============================================================
 
 def upload_files(bucket, manifest):
@@ -266,7 +369,10 @@ def upload_files(bucket, manifest):
 
     for folder, files in manifest.items():
 
-        logger.info("Uploading folder: %s", folder)
+        logger.info(
+            "Uploading folder: %s",
+            folder,
+        )
 
         for file_path in files:
 
@@ -279,23 +385,28 @@ def upload_files(bucket, manifest):
             )
 
             file_size = file_path.stat().st_size
-            source_checksum = calculate_sha256(file_path)
+
+            # Calculate actual source SHA256.
+            source_checksum = calculate_file_sha256(
+                file_path
+            )
 
             blob = bucket.blob(destination)
 
             logger.info(
-                "Uploading %s -> gs://%s/%s",
+                "Uploading: %s -> gs://%s/%s",
                 file_path,
                 bucket.name,
                 destination,
             )
 
+            # GCS upload with automatic transfer checksum.
             blob.upload_from_filename(
                 str(file_path),
                 checksum="auto",
             )
 
-            # Verify uploaded object size and checksum.
+            # Refresh object metadata.
             blob.reload()
 
             if blob.size != file_size:
@@ -303,19 +414,31 @@ def upload_files(bucket, manifest):
                     f"Size verification failed: {destination}"
                 )
 
-            remote_checksum = calculate_sha256(file_path)
+            # Download remote object into a temporary file.
+            # This verifies the actual stored content.
+            with tempfile.TemporaryFile(mode="w+b") as remote_file:
+
+                blob.download_to_file(
+                    remote_file,
+                    checksum="auto",
+                )
+
+                remote_checksum = calculate_sha256(
+                    remote_file
+                )
 
             if source_checksum != remote_checksum:
                 raise RuntimeError(
-                    f"Checksum verification failed: {destination}"
+                    f"SHA256 verification failed: {destination}"
                 )
 
             uploaded_count += 1
             total_bytes += file_size
 
             logger.info(
-                "Uploaded and verified: %s",
+                "UPLOAD VERIFIED: %s | Size: %d bytes",
                 destination,
+                file_size,
             )
 
     return uploaded_count, total_bytes
@@ -327,65 +450,124 @@ def upload_files(bucket, manifest):
 
 def sync_folders(**context):
 
-    selected_folders = context["params"]["folders"]
-
-    logger.info("=" * 60)
+    logger.info("=" * 70)
     logger.info("HANDUEDGE GCS FOLDER SYNCHRONIZATION")
-    logger.info("=" * 60)
+    logger.info("=" * 70)
 
-    logger.info("Selected folders: %s", selected_folders)
+    dag_run = context.get("dag_run")
 
-    # STEP 1: Validate all selected source folders.
-    # Nothing is deleted until validation succeeds.
-
-    manifest = validate_and_build_manifest(selected_folders)
-
-    total_source_files = sum(
-        len(files) for files in manifest.values()
+    logger.info(
+        "DAG Run ID: %s",
+        dag_run.run_id if dag_run else "N/A",
     )
 
-    logger.info("Total source files: %d", total_source_files)
+    # STEP 1: Read and validate arguments.
 
-    # STEP 2: Initialize GCP and verify bucket access.
+    selected_folders = get_selected_folders(context)
+
+    logger.info(
+        "Selected folders: %s",
+        selected_folders,
+    )
+
+    # STEP 2: Validate every source folder.
+    # No GCS modifications happen before this completes.
+
+    manifest = validate_and_build_manifest(
+        selected_folders
+    )
+
+    total_source_files = sum(
+        len(files)
+        for files in manifest.values()
+    )
+
+    total_source_bytes = sum(
+        file.stat().st_size
+        for files in manifest.values()
+        for file in files
+    )
+
+    logger.info(
+        "Total source files: %d",
+        total_source_files,
+    )
+
+    logger.info(
+        "Total source size: %d bytes",
+        total_source_bytes,
+    )
+
+    # STEP 3: Initialize GCP and verify bucket access.
 
     client, bucket = load_gcp_configuration()
 
-    # STEP 3: Delete existing destination prefixes.
+    # STEP 4: Delete existing destination prefixes.
 
-    logger.info("PHASE 1: DELETING EXISTING GCS OBJECTS")
+    logger.warning("=" * 70)
+    logger.warning("PHASE 1: DELETING EXISTING GCS OBJECTS")
+    logger.warning("=" * 70)
 
     deleted_count = delete_gcs_folders(
         bucket,
         selected_folders,
     )
 
-    # STEP 4: Upload selected folders.
+    # STEP 5: Upload files.
 
+    logger.info("=" * 70)
     logger.info("PHASE 2: UPLOADING SOURCE FILES")
+    logger.info("=" * 70)
 
     uploaded_count, total_bytes = upload_files(
         bucket,
         manifest,
     )
 
-    # STEP 5: Summary.
+    # STEP 6: Verify completion.
 
-    logger.info("=" * 60)
-    logger.info("SYNCHRONIZATION COMPLETED")
-    logger.info("=" * 60)
+    if uploaded_count != total_source_files:
+        raise RuntimeError(
+            f"Upload count mismatch. "
+            f"Expected: {total_source_files}, "
+            f"Uploaded: {uploaded_count}"
+        )
 
-    logger.info("Folders synchronized: %d", len(selected_folders))
-    logger.info("Objects deleted: %d", deleted_count)
-    logger.info("Files uploaded: %d", uploaded_count)
-    logger.info("Total bytes uploaded: %d", total_bytes)
+    # STEP 7: Summary.
+
+    logger.info("=" * 70)
+    logger.info("SYNCHRONIZATION COMPLETED SUCCESSFULLY")
+    logger.info("=" * 70)
+
+    logger.info(
+        "Folders synchronized: %d",
+        len(selected_folders),
+    )
+
+    logger.info(
+        "Objects deleted: %d",
+        deleted_count,
+    )
+
+    logger.info(
+        "Files uploaded and verified: %d",
+        uploaded_count,
+    )
+
+    logger.info(
+        "Total bytes uploaded: %d",
+        total_bytes,
+    )
 
     for folder in selected_folders:
 
         logger.info(
-            "GCS destination: gs://%s/%s/",
+            "Destination: gs://%s/%s/",
             bucket.name,
             folder,
         )
+
+    logger.info("=" * 70)
 
     return {
         "folders": selected_folders,
@@ -397,20 +579,29 @@ def sync_folders(**context):
 
 
 # ============================================================
-# AIRFLOW DAG
+# AIRFLOW DEFAULT ARGUMENTS
 # ============================================================
 
 default_args = {
+
     "owner": "handuedge",
+
     "depends_on_past": False,
+
     "retries": 1,
+
     "retry_delay": timedelta(minutes=3),
+
 }
 
 
+# ============================================================
+# AIRFLOW DAG DEFINITION
+# ============================================================
+
 with DAG(
 
-    dag_id="handuedge_gcs_folder_sync",
+    dag_id=DAG_ID,
 
     description=(
         "Selective one-way synchronization of homelab "
@@ -419,7 +610,13 @@ with DAG(
 
     default_args=default_args,
 
-    start_date=datetime(2026, 12, 18),
+    # Explicit UTC timezone and a date safely in the past.
+    start_date=pendulum.datetime(
+        2026,
+        12,
+        1,
+        tz="UTC",
+    ),
 
     schedule=None,
 
@@ -471,6 +668,7 @@ with DAG(
 
         python_callable=sync_folders,
 
+        execution_timeout=timedelta(hours=12),
+
     )
 
-    sync_task
