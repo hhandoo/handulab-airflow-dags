@@ -86,7 +86,7 @@ OCR_THREADS_PER_TASK = 2
 
 # Batch tasks running at the same time. Default: use every core.
 # Lower it if the server must stay responsive while this runs.
-PARALLEL_TASKS = max(1, (os.cpu_count() or 2) // OCR_THREADS_PER_TASK)
+PARALLEL_TASKS = 4
 
 # A batch is stopped and retried if it runs longer than this.
 BATCH_TIME_LIMIT_HOURS = 8
